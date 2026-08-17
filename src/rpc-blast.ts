@@ -1,44 +1,45 @@
 import chalk from "chalk";
 import { keccak256 } from "ethers";
+import {
+  RPC_RECEIPT_POLL_MS,
+  RPC_RECEIPT_TIMEOUT_MS,
+  RPC_SEND_TIMEOUT_MS,
+  errorMessage,
+  fetchTextWithTimeout,
+  rpcRequest,
+} from "./rpc-client";
 
 export interface RpcEndpoint {
   url: string;
   label: string;
 }
 
+export type BlastStatus = "accepted" | "rejected" | "unknown";
+
 export interface BlastResult {
   label: string;
+  status: BlastStatus;
   txHash: string | null;
   error: string | null;
 }
 
-// Parse RPC URLs and assign labels
 export function parseRpcEndpoints(rpcUrls: string[]): RpcEndpoint[] {
-  return rpcUrls.map((url, i) => ({
-    url,
-    label: labelFromUrl(url, i),
-  }));
+  return rpcUrls.map((url, i) => ({ url, label: labelFromUrl(url, i) }));
 }
 
 function labelFromUrl(url: string, index: number): string {
   const lower = url.toLowerCase();
-  if (lower.includes("sequencer.base.org")) return "mainnet-sequencer.base.org";
-  if (lower.includes("sequencer.mainnet.chain.robinhood.com")) return "robinhood-sequencer";
-  if (lower.includes("rpc.mainnet.chain.robinhood.com")) return "robinhood-public";
+  if (lower.includes("mainnet-sequencer.base.org")) return "BASE-SEQUENCER";
+  if (lower.includes("sequencer.mainnet.chain.robinhood.com")) return "ROBINHOOD-SEQUENCER";
+  if (lower.includes("rpc.mainnet.chain.robinhood.com")) return "ROBINHOOD-PUBLIC";
   if (lower.includes("alchemy")) return "ALCHEMY";
-  if (lower.includes("flashbots")) return "FLASHBOTS-PROTECT";
-  if (lower.includes("llamarpc")) {
-    // llamarpc serves several networks — keep the host so the label stays honest
-    try { return new URL(url).hostname; } catch { return "llamarpc"; }
-  }
   if (lower.includes("quicknode")) return "QUICKNODE";
   if (lower.includes("infura")) return "INFURA";
   if (lower.includes("ankr")) return "ANKR";
   if (lower.includes("publicnode")) return "PUBLICNODE";
   if (lower.includes("cloudflare")) return "CLOUDFLARE";
   try {
-    const hostname = new URL(url).hostname;
-    return hostname;
+    return new URL(url).hostname;
   } catch {
     return `RPC[${index}]`;
   }
@@ -49,10 +50,9 @@ export interface PreparedBlast {
   body: string;
 }
 
-// Call this BEFORE the fire moment (after signing) — does all compute work upfront
 export function prepareBlast(rawTx: string): PreparedBlast {
   return {
-    txHash: keccak256(rawTx) as string,
+    txHash: keccak256(rawTx),
     body: JSON.stringify({
       jsonrpc: "2.0",
       method: "eth_sendRawTransaction",
@@ -62,102 +62,153 @@ export function prepareBlast(rawTx: string): PreparedBlast {
   };
 }
 
-// Blast a raw signed tx to all RPC endpoints simultaneously — FIRE AND FORGET
-// Returns immediately after initiating fetch calls (sub-ms dispatch)
-// Responses are collected via the returned promise for logging later
+function acceptedError(message: string): boolean {
+  return /already known|already exists|known transaction|already in mempool/i.test(message);
+}
+
+function ambiguousError(message: string): boolean {
+  return /nonce too low|replacement transaction underpriced|already imported/i.test(message);
+}
+
+async function sendOne(
+  endpoint: RpcEndpoint,
+  body: string
+): Promise<BlastResult> {
+  try {
+    const { response, text } = await fetchTextWithTimeout(
+      endpoint.url,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      },
+      RPC_SEND_TIMEOUT_MS,
+      "eth_sendRawTransaction"
+    );
+    let json: any;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return {
+        label: endpoint.label,
+        status:
+          response.status >= 400 && response.status < 500
+            ? "rejected"
+            : "unknown",
+        txHash: null,
+        error: `HTTP ${response.status} non-JSON response`,
+      };
+    }
+
+    if (typeof json.result === "string") {
+      console.log(chalk.green(`  ${endpoint.label}  ACCEPTED ${json.result}`));
+      return {
+        label: endpoint.label,
+        status: "accepted",
+        txHash: json.result,
+        error: null,
+      };
+    }
+
+    const message = json.error?.message || JSON.stringify(json.error || json);
+    if (acceptedError(message)) {
+      console.log(chalk.yellow(`  ${endpoint.label}  KNOWN (${message})`));
+      return {
+        label: endpoint.label,
+        status: "accepted",
+        txHash: null,
+        error: message,
+      };
+    }
+    if (ambiguousError(message)) {
+      console.log(chalk.yellow(`  ${endpoint.label}  UNKNOWN ${message}`));
+      return {
+        label: endpoint.label,
+        status: "unknown",
+        txHash: null,
+        error: message,
+      };
+    }
+
+    console.log(chalk.red(`  ${endpoint.label}  REJECTED ${message}`));
+    return {
+      label: endpoint.label,
+      status: "rejected",
+      txHash: null,
+      error: message,
+    };
+  } catch (err: unknown) {
+    // A client-side timeout does not prove rejection: the node may have accepted
+    // the bytes before the response was lost. Keep checking the known local hash.
+    const message = errorMessage(err);
+    console.log(chalk.yellow(`  ${endpoint.label}  UNKNOWN ${message}`));
+    return {
+      label: endpoint.label,
+      status: "unknown",
+      txHash: null,
+      error: message,
+    };
+  }
+}
+
 export function blastToAll(
   rawTxOrPrepared: string | PreparedBlast,
   endpoints: RpcEndpoint[]
 ): { txHash: string; responsePromise: Promise<BlastResult[]> } {
-  const prepared: PreparedBlast =
+  const prepared =
     typeof rawTxOrPrepared === "string"
       ? prepareBlast(rawTxOrPrepared)
       : rawTxOrPrepared;
-
-  const { txHash, body } = prepared;
-
-  // Fire ALL requests — these are initiated immediately (non-blocking)
-  const firePromises = endpoints.map((ep) =>
-    fetch(ep.url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-    })
+  const responsePromise = Promise.all(
+    endpoints.map((endpoint) => sendOne(endpoint, prepared.body))
   );
-
-  // Collect responses asynchronously — caller awaits this AFTER printing dispatch time
-  const responsePromise = Promise.allSettled(firePromises).then(async (settled) => {
-    const results: BlastResult[] = [];
-    for (let i = 0; i < settled.length; i++) {
-      const ep = endpoints[i];
-      const s = settled[i];
-      if (s.status === "fulfilled") {
-        try {
-          const json = (await s.value.json()) as any;
-          if (json.result) {
-            console.log(chalk.green(`  [${i}] ${ep.label}  TX: ${json.result}`));
-            results.push({ label: ep.label, txHash: json.result, error: null });
-          } else if (json.error) {
-            const errMsg = json.error.message || JSON.stringify(json.error);
-            if (errMsg.includes("already known") || errMsg.includes("already exists")) {
-              console.log(chalk.yellow(`  [${i}] ${ep.label}  ERR: already known`));
-            } else {
-              console.log(chalk.red(`  [${i}] ${ep.label}  ERR: ${errMsg}`));
-            }
-            results.push({ label: ep.label, txHash: null, error: errMsg });
-          }
-        } catch (err: any) {
-          console.log(chalk.red(`  [${i}] ${ep.label}  ERR: ${err.message}`));
-          results.push({ label: ep.label, txHash: null, error: err.message });
-        }
-      } else {
-        console.log(chalk.red(`  [${i}] ${ep.label}  ERR: ${s.reason?.message || s.reason}`));
-        results.push({ label: ep.label, txHash: null, error: s.reason?.message || String(s.reason) });
-      }
-    }
-    return results;
-  });
-
-  // Return IMMEDIATELY — txHash computed locally, fetches already in flight
-  return { txHash, responsePromise };
+  return { txHash: prepared.txHash, responsePromise };
 }
 
-// Wait for tx receipt and return block info
+export interface ReceiptInfo {
+  block: number;
+  position: number;
+  gasUsed: number;
+  status: "SUCCESS" | "REVERTED";
+}
+
+interface RpcReceipt {
+  blockNumber: string;
+  transactionIndex: string;
+  gasUsed: string;
+  status: string;
+}
+
 export async function waitForReceipt(
   txHash: string,
-  rpcUrl: string,
-  timeoutMs: number = 30000
-): Promise<{ block: number; position: number; gasUsed: number; status: string } | null> {
-  const start = Date.now();
+  rpcUrls: string[],
+  timeoutMs = 60_000
+): Promise<ReceiptInfo | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const attempts = await Promise.allSettled(
+      rpcUrls.map((rpcUrl) =>
+        rpcRequest<RpcReceipt | null>(
+          rpcUrl,
+          "eth_getTransactionReceipt",
+          [txHash],
+          RPC_RECEIPT_TIMEOUT_MS
+        )
+      )
+    );
 
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const res = await fetch(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          method: "eth_getTransactionReceipt",
-          params: [txHash],
-          id: 1,
-        }),
-      });
+    for (const attempt of attempts) {
+      if (attempt.status !== "fulfilled" || !attempt.value) continue;
+      const receipt = attempt.value;
+      return {
+        block: Number.parseInt(receipt.blockNumber, 16),
+        position: Number.parseInt(receipt.transactionIndex, 16),
+        gasUsed: Number.parseInt(receipt.gasUsed, 16),
+        status: receipt.status === "0x1" ? "SUCCESS" : "REVERTED",
+      };
+    }
 
-      const json = (await res.json()) as any;
-      const receipt = json.result;
-
-      if (receipt) {
-        return {
-          block: parseInt(receipt.blockNumber, 16),
-          position: parseInt(receipt.transactionIndex, 16),
-          gasUsed: parseInt(receipt.gasUsed, 16),
-          status: receipt.status === "0x1" ? "SUCCESS" : "REVERTED",
-        };
-      }
-    } catch {}
-
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((resolve) => setTimeout(resolve, RPC_RECEIPT_POLL_MS));
   }
-
   return null;
 }

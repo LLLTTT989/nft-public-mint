@@ -1,31 +1,23 @@
-// Build SeaDrop public-mint calldata locally, with no OpenSea involvement.
-//
-// A public stage is unsigned: SeaDrop.mintPublic() takes only the drop's own
-// parameters, so the whole transaction can be assembled from on-chain reads.
-// That removes the access token, its expiry, OpenSea's rate limits, and — the
-// part that actually matters for FCFS — the ~1s API round-trip from the
-// critical path, because every tx can be signed before the stage even opens.
-//
-// The allowlist/FCFS stage is different in kind: mintSigned() carries a
-// server-produced signature bound to one wallet, so that path still needs
-// OpenSea and there is no local equivalent.
+// Build SeaDrop public-mint calldata locally from bounded on-chain reads.
 
-import { Contract, Interface, JsonRpcProvider } from "ethers";
+import { Interface } from "ethers";
+import { RPC_READ_TIMEOUT_MS, rpcRequest } from "./rpc-client";
 
 export const SEADROP_ADDRESS = "0x00005EA00Ac477B1030CE78506496e8C2dE24bf5";
-
-// OpenSea's standard fee collector — the usual allowed recipient on their drops.
-// Only used when a drop leaves the recipient list empty and unrestricted, since
-// SeaDrop rejects the zero address outright.
 const OPENSEA_FEE_RECIPIENT = "0x0000a26b00c1F0DF003000390027140000fAa719";
 
-const PUBLIC_ABI = [
+const SEADROP_ABI = [
   "function mintPublic(address nftContract, address feeRecipient, address minterIfNotPayer, uint256 quantity) payable",
   "function getPublicDrop(address nftContract) view returns (tuple(uint80 mintPrice, uint48 startTime, uint48 endTime, uint16 maxTotalMintableByWallet, uint16 feeBps, bool restrictFeeRecipients))",
   "function getAllowedFeeRecipients(address nftContract) view returns (address[])",
 ];
 
-const IFACE = new Interface(PUBLIC_ABI);
+const NFT_ABI = [
+  "function getMintStats(address minter) view returns (uint256 minterNumMinted, uint256 currentTotalSupply, uint256 maxSupply)",
+];
+
+const SEADROP_IFACE = new Interface(SEADROP_ABI);
+const NFT_IFACE = new Interface(NFT_ABI);
 
 export interface PublicDrop {
   mintPrice: bigint;
@@ -36,36 +28,57 @@ export interface PublicDrop {
   restrictFeeRecipients: boolean;
 }
 
+export interface MintStats {
+  minterNumMinted: bigint;
+  currentTotalSupply: bigint;
+  maxSupply: bigint;
+}
+
 export interface LocalMintPlan {
-  to: string; // always the SeaDrop singleton
-  data: string; // identical for every wallet — see minterIfNotPayer below
-  value: bigint; // mintPrice × quantity, exactly what SeaDrop expects
+  to: string;
+  data: string;
+  value: bigint;
   drop: PublicDrop;
   feeRecipient: string;
 }
 
-// Returns null when this contract has no public drop on the SeaDrop singleton —
-// either it isn't a SeaDrop collection at all, or it uses a newer variant that
-// keeps drop config on the token contract itself.
+async function ethCall(
+  rpcUrl: string,
+  to: string,
+  data: string,
+  timeoutMs = RPC_READ_TIMEOUT_MS
+): Promise<string> {
+  return rpcRequest<string>(
+    rpcUrl,
+    "eth_call",
+    [{ to, data }, "latest"],
+    timeoutMs
+  );
+}
+
 export async function fetchPublicDrop(
   rpcUrl: string,
-  nftContract: string
+  nftContract: string,
+  timeoutMs = RPC_READ_TIMEOUT_MS
 ): Promise<PublicDrop | null> {
-  const provider = new JsonRpcProvider(rpcUrl);
-  const seadrop = new Contract(SEADROP_ADDRESS, PUBLIC_ABI, provider);
-
   try {
-    const raw = await seadrop.getPublicDrop(nftContract);
+    const data = SEADROP_IFACE.encodeFunctionData("getPublicDrop", [nftContract]);
+    const raw = await ethCall(rpcUrl, SEADROP_ADDRESS, data, timeoutMs);
+    const [decoded] = SEADROP_IFACE.decodeFunctionResult("getPublicDrop", raw);
     const drop: PublicDrop = {
-      mintPrice: BigInt(raw.mintPrice),
-      startTime: Number(raw.startTime),
-      endTime: Number(raw.endTime),
-      maxTotalMintableByWallet: Number(raw.maxTotalMintableByWallet),
-      feeBps: Number(raw.feeBps),
-      restrictFeeRecipients: Boolean(raw.restrictFeeRecipients),
+      mintPrice: BigInt(decoded.mintPrice),
+      startTime: Number(decoded.startTime),
+      endTime: Number(decoded.endTime),
+      maxTotalMintableByWallet: Number(decoded.maxTotalMintableByWallet),
+      feeBps: Number(decoded.feeBps),
+      restrictFeeRecipients: Boolean(decoded.restrictFeeRecipients),
     };
-    // An unset mapping entry decodes to all zeros rather than reverting.
-    if (drop.startTime === 0 && drop.endTime === 0 && drop.maxTotalMintableByWallet === 0) {
+
+    if (
+      drop.startTime === 0 &&
+      drop.endTime === 0 &&
+      drop.maxTotalMintableByWallet === 0
+    ) {
       return null;
     }
     return drop;
@@ -74,19 +87,23 @@ export async function fetchPublicDrop(
   }
 }
 
-// SeaDrop reverts on a zero fee recipient, and on a disallowed one when the drop
-// restricts them — so this has to come from the chain, not a guess.
 export async function resolveFeeRecipient(
   rpcUrl: string,
   nftContract: string,
-  restricted: boolean
+  restricted: boolean,
+  timeoutMs = RPC_READ_TIMEOUT_MS
 ): Promise<{ address: string; source: string } | null> {
-  const provider = new JsonRpcProvider(rpcUrl);
-  const seadrop = new Contract(SEADROP_ADDRESS, PUBLIC_ABI, provider);
-
   let allowed: string[] = [];
   try {
-    allowed = await seadrop.getAllowedFeeRecipients(nftContract);
+    const data = SEADROP_IFACE.encodeFunctionData("getAllowedFeeRecipients", [
+      nftContract,
+    ]);
+    const raw = await ethCall(rpcUrl, SEADROP_ADDRESS, data, timeoutMs);
+    const decoded = SEADROP_IFACE.decodeFunctionResult(
+      "getAllowedFeeRecipients",
+      raw
+    );
+    allowed = Array.from(decoded[0] as readonly string[], (value) => String(value));
   } catch {
     allowed = [];
   }
@@ -94,22 +111,19 @@ export async function resolveFeeRecipient(
   if (allowed.length > 0) {
     return { address: allowed[0], source: "allowed fee recipient on-chain" };
   }
-  if (restricted) {
-    // Nothing allowed and the drop enforces the list — a public mint cannot be
-    // constructed at all, locally or otherwise.
-    return null;
-  }
-  return { address: OPENSEA_FEE_RECIPIENT, source: "OpenSea default (drop does not restrict)" };
+  if (restricted) return null;
+  return {
+    address: OPENSEA_FEE_RECIPIENT,
+    source: "OpenSea default (drop does not restrict)",
+  };
 }
 
-// minterIfNotPayer = address(0) means "credit the caller", so the calldata is
-// byte-identical for every wallet and can be encoded once and shared.
 export function encodeMintPublic(
   nftContract: string,
   feeRecipient: string,
   quantity: number
 ): string {
-  return IFACE.encodeFunctionData("mintPublic", [
+  return SEADROP_IFACE.encodeFunctionData("mintPublic", [
     nftContract,
     feeRecipient,
     "0x0000000000000000000000000000000000000000",
@@ -120,12 +134,18 @@ export function encodeMintPublic(
 export async function buildLocalMintPlan(
   rpcUrl: string,
   nftContract: string,
-  quantity: number
+  quantity: number,
+  timeoutMs = RPC_READ_TIMEOUT_MS
 ): Promise<LocalMintPlan | null> {
-  const drop = await fetchPublicDrop(rpcUrl, nftContract);
+  const drop = await fetchPublicDrop(rpcUrl, nftContract, timeoutMs);
   if (!drop) return null;
 
-  const fee = await resolveFeeRecipient(rpcUrl, nftContract, drop.restrictFeeRecipients);
+  const fee = await resolveFeeRecipient(
+    rpcUrl,
+    nftContract,
+    drop.restrictFeeRecipients,
+    timeoutMs
+  );
   if (!fee) return null;
 
   return {
@@ -134,5 +154,21 @@ export async function buildLocalMintPlan(
     value: drop.mintPrice * BigInt(quantity),
     drop,
     feeRecipient: fee.address,
+  };
+}
+
+export async function fetchMintStats(
+  rpcUrl: string,
+  nftContract: string,
+  minter: string,
+  timeoutMs = RPC_READ_TIMEOUT_MS
+): Promise<MintStats> {
+  const data = NFT_IFACE.encodeFunctionData("getMintStats", [minter]);
+  const raw = await ethCall(rpcUrl, nftContract, data, timeoutMs);
+  const decoded = NFT_IFACE.decodeFunctionResult("getMintStats", raw);
+  return {
+    minterNumMinted: BigInt(decoded[0]),
+    currentTotalSupply: BigInt(decoded[1]),
+    maxSupply: BigInt(decoded[2]),
   };
 }

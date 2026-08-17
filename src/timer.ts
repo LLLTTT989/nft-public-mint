@@ -1,74 +1,60 @@
 import chalk from "chalk";
 import ora from "ora";
 
-export async function waitForMintTime(mintTime: Date, earlyFireMs: number = 0): Promise<void> {
-  // Fire early by earlyFireMs — tx sits in mempool and lands the moment contract allows
-  const fireTime = new Date(mintTime.getTime() - earlyFireMs);
-  const now = new Date();
-  const diff = fireTime.getTime() - now.getTime();
+export async function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
 
-  if (diff <= 0) {
+export async function waitUntil(
+  target: Date,
+  label = "Waiting",
+  spinWindowMs = 80
+): Promise<void> {
+  let remaining = target.getTime() - Date.now();
+  if (remaining <= 0) return;
+
+  let spinner: ReturnType<typeof ora> | null = null;
+  if (remaining > 10_000) {
+    spinner = ora({ text: formatCountdown(target, label), color: "cyan" }).start();
+    while ((remaining = target.getTime() - Date.now()) > 5_000) {
+      await sleep(Math.min(500, Math.max(50, remaining - 5_000)));
+      if (spinner) spinner.text = formatCountdown(target, label);
+    }
+    spinner.stop();
+  }
+
+  remaining = target.getTime() - Date.now();
+  if (remaining > spinWindowMs) {
+    await sleep(remaining - spinWindowMs);
+  }
+
+  while (Date.now() < target.getTime()) {
+    // A deliberately short final spin avoids scheduler jitter without burning
+    // CPU during the long wait.
+  }
+}
+
+export async function waitForMintTime(
+  mintTime: Date,
+  earlyFireMs = 0
+): Promise<void> {
+  const fireTime = new Date(mintTime.getTime() - earlyFireMs);
+  if (fireTime.getTime() <= Date.now()) {
     console.log(chalk.yellow("  Fire time already passed — sending immediately."));
     return;
   }
-
   console.log(chalk.bold.white(`\n⏰ Mint time: ${mintTime.toISOString()}`));
-  if (earlyFireMs > 0) {
-    console.log(chalk.bold.yellow(`  🔥 Early fire: ${earlyFireMs}ms before mint → firing at ${fireTime.toISOString()}`));
-  }
-  console.log(chalk.gray(`  Now: ${now.toISOString()} | Waiting ${Math.ceil(diff / 1000)}s...\n`));
-
-  // If more than 10 seconds away, show a countdown spinner
-  if (diff > 10000) {
-    const spinner = ora({
-      text: formatCountdown(fireTime),
-      color: "cyan",
-    }).start();
-
-    await new Promise<void>((resolve) => {
-      const interval = setInterval(() => {
-        const remaining = fireTime.getTime() - Date.now();
-
-        if (remaining <= 5000) {
-          clearInterval(interval);
-          spinner.stop();
-          resolve();
-        } else {
-          spinner.text = formatCountdown(fireTime);
-        }
-      }, 500);
-    });
-  }
-
-  // Precise wait for the last few seconds using a tight loop
-  const remaining = fireTime.getTime() - Date.now();
-  if (remaining > 0) {
-    if (remaining > 100) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, remaining - 100)
-      );
-    }
-
-    // Tight spin-wait for the final milliseconds
-    while (Date.now() < fireTime.getTime()) {
-      // Spin-wait — burns CPU but gives sub-ms precision
-    }
-  }
-
+  await waitUntil(fireTime, "Waiting for mint");
   console.log(chalk.bold.green("  🟢 FIRING!\n"));
 }
 
-function formatCountdown(target: Date): string {
-  const diff = target.getTime() - Date.now();
-  const hours = Math.floor(diff / 3600000);
-  const minutes = Math.floor((diff % 3600000) / 60000);
-  const seconds = Math.floor((diff % 60000) / 1000);
-
-  if (hours > 0) {
-    return `  Waiting... ${hours}h ${minutes}m ${seconds}s remaining`;
-  }
-  if (minutes > 0) {
-    return `  Waiting... ${minutes}m ${seconds}s remaining`;
-  }
-  return `  Waiting... ${seconds}s remaining`;
+function formatCountdown(target: Date, label: string): string {
+  const diff = Math.max(0, target.getTime() - Date.now());
+  const hours = Math.floor(diff / 3_600_000);
+  const minutes = Math.floor((diff % 3_600_000) / 60_000);
+  const seconds = Math.floor((diff % 60_000) / 1_000);
+  if (hours > 0) return `  ${label}... ${hours}h ${minutes}m ${seconds}s`;
+  if (minutes > 0) return `  ${label}... ${minutes}m ${seconds}s`;
+  return `  ${label}... ${seconds}s`;
 }

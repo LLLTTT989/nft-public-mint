@@ -1,191 +1,181 @@
 # NFT Public Mint Sniper
 
-A command-line tool for sniping **public** NFT mints on OpenSea's SeaDrop, across
-Ethereum, Base and Robinhood Chain.
+A command-line tool for public OpenSea SeaDrop mints on Ethereum, Base and
+Robinhood Chain. Transactions are assembled from on-chain SeaDrop state, signed
+locally and sent as raw transactions to the exact RPC endpoints you approve.
 
-It builds the mint transaction from **on-chain data only** - price, fee recipient
-and per-wallet limit all come straight from the SeaDrop contract. That means:
+This version adds a hardened final execution path:
 
-- **No OpenSea account, login, or access token.**
-- **No API rate limits** to lose a mint to.
-- **Faster.** Every transaction is signed and serialised *before* the stage opens,
-  so at the exact start time the only work left is writing bytes to the network.
+1. **Private RPC isolation.** Once a manual or `.env` RPC exists, built-in public
+   fallbacks are not appended and never receive the signed transaction.
+2. **SeaDrop runtime verification.** The fixed SeaDrop address is checked against
+   official Ethereum and Base runtime references. Constructor immutables are
+   validated separately, so Robinhood must have the same normalized runtime,
+   the expected chain ID and the correct EIP-712 domain separator.
+3. **Final T-5 refresh.** Drop terms, runtime, base fee, pending nonce, balance,
+   wallet mint count and collection supply are refreshed shortly before fire.
+   Transactions are signed only after that refresh. RPC sockets are warmed again
+   shortly before T0.
+4. **Real wallet filtering.** A wallet is skipped before signing when its balance,
+   nonce or mint stats cannot be verified, it is underfunded, it exceeds the
+   per-wallet cap, or including it would exceed remaining collection supply.
+5. **Bounded networking.** Every RPC, OpenSea lookup, warm-up, send and receipt
+   request has a timeout. A send timeout is treated as **unknown**, not as proof
+   of rejection, and the locally known transaction hash is still checked.
 
-Multi-wallet: paste as many keys as you like and they all fire in parallel.
+## Scope
 
----
+Only `SeaDrop.mintPublic()` is supported. Signed stages, Merkle allowlists and
+token-gated stages require different calldata and are intentionally rejected.
 
-## Requirements
+Use dedicated low-balance hot wallets funded only for the intended mint. Do not
+paste a primary wallet key into any minting script.
 
-- **Node.js 18 or newer** — check with `node --version`. Get it from
-  [nodejs.org](https://nodejs.org) if you don't have it.
-- A wallet with some ETH on the chain you're minting on.
-
----
-
-## Step 1 — Install
-
-Run these **one line at a time**, pressing Enter after each:
+## Install
 
 ```bash
 git clone https://github.com/morsyxbt/nft-public-mint.git
 cd nft-public-mint
-npm install
+npm ci --ignore-scripts
 npm run build
+npm test
 ```
 
-Before running `npm install`, check your prompt ends in `nft-public-mint` — if the
-`cd` didn't take, everything after it fails.
-
-Then confirm the build worked:
-
-```bash
-npm start -- --help
-```
-
-<details>
-<summary>Install errors</summary>
-
-**`Set-Location : A positional parameter cannot be found`** (Windows PowerShell)
-Two commands got pasted onto one line — you'll see something like
-`cd nft-public-mintnpm install`. Run each line separately.
-
-**`Could not read package.json` / `Missing script: build`**
-You're in the wrong folder. Run `cd nft-public-mint` first.
-
-**`npm` or `git` is not recognised**
-Install [Node.js 18+](https://nodejs.org) and [Git](https://git-scm.com/downloads),
-then reopen your terminal.
-
-</details>
-
-## Step 2 — Configure (optional but recommended)
-
-```bash
-cp .env.example .env
-```
-
-Open `.env` and add a private RPC URL for the chain you'll mint on, e.g.:
-
-```
-RPC_URL_BASE=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
-```
-
-A free [Alchemy](https://alchemy.com) key takes two minutes and is the single
-biggest factor in whether you win a contested mint. You can also paste it at the
-prompt instead — the tool works without any `.env` at all, falling back to public
-nodes.
-
-> **Never put private keys in `.env`.** You paste them into the CLI at run time.
-> They're held in memory for that run only and never written to disk.
-
-## Step 3 — Run it
+Run:
 
 ```bash
 npm start
 ```
 
-The wizard asks you seven things:
+The wizard asks for private keys, chain, quantity, NFT link or contract, RPCs,
+gas and timing. Nothing is signed or sent until the final `Fire?` confirmation.
 
-| Step | What it wants |
-|---|---|
-| **1. Private keys** | Paste one per line, hidden as you type. Blank line to finish. Each key is confirmed back to you by its wallet address, so you can check you pasted the right one. |
-| **2. Chain** | Ethereum, Base, or Robinhood. |
-| **3. Quantity** | How many NFTs **per wallet**. |
-| **4. NFT link** | An OpenSea collection link, an item link, a slug, or the raw `0x` contract address. A contract address or item link always works with no API key; a collection slug needs a lookup that usually works unauthenticated. |
-| **5. RPC** | Paste a full URL, or just your Alchemy key and it expands automatically. Blank uses `.env`, or public nodes. |
-| **6. Gas** | Ceiling and tip. The live base fee is shown right above the prompt. |
-| **7. Timing** | Wait for the stage to open, or fire now if it's already live. |
+## RPC behavior
 
-Then it shows a summary and asks `Fire?`. **Nothing is sent until you type `y`.**
+Configure one or more comma-separated endpoints:
 
-## Step 4 — Set it and walk away
+```dotenv
+RPC_URL_BASE=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+RPC_URL_ROBINHOOD=https://your-private-robinhood-rpc.example
+```
 
-If the drop opens later, choose **"Wait for the stage"**. It pre-signs everything,
-holds, and fires at the exact start time — no supervision needed. The `Fire?`
-confirmation comes *before* the wait, so there's no second prompt at mint time.
+When either a manual value or a chain-specific `.env` value exists, that exact
+set is used. Public fallbacks are disabled. To broadcast to a sequencer as well,
+enter it explicitly together with a query-capable RPC:
 
-Two things to get right if you're leaving it running:
+```text
+https://your-private-rpc.example,https://mainnet-sequencer.base.org
+```
 
-- **Stop your computer from sleeping.** A sleeping machine suspends the process
-  and the countdown freezes.
-- **Leave the terminal window open.** Closing it kills the run.
+A wrong-chain endpoint is dropped. An endpoint that cannot prove its chain ID is
+dropped unless it is an explicitly entered, built-in trusted sequencer URL.
 
----
+## Runtime verification
 
-## Understanding gas
+Before reading a drop, the program fetches code at:
 
-Three different numbers, and mixing them up is the most common way to lose a mint:
+```text
+0x00005EA00Ac477B1030CE78506496e8C2dE24bf5
+```
 
-| Term | What it is | Who sets it |
-|---|---|---|
-| **Base fee** | The network's price. Burned. | The chain |
-| **Priority fee** (tip) | Paid on top, to the block producer | You |
-| **Max fee** | The ceiling you'll tolerate | You |
+It verifies:
 
-**You pay base fee + tip.** The max fee is only a cap — if the base fee is
-0.006 gwei and your tip is 0.05, you pay 0.056 gwei no matter whether your
-ceiling is 2 or 200.
+- exact official runtime length;
+- embedded immutable chain ID;
+- embedded EIP-712 domain separator for `SeaDrop`, version `1.0`, selected chain
+  and the fixed contract address;
+- normalized runtime hash against both Ethereum and Base references.
 
-**But the ceiling is not free.** Before a node will even accept your transaction,
-it checks that your wallet holds `gasLimit × maxFee + mint price`. So a high
-ceiling with a thin wallet gets rejected outright, even though the real cost is
-tiny. The tool checks this before firing and tells you the highest ceiling your
-balance can support.
+The reference RPCs receive only `eth_getCode` for the fixed SeaDrop address. They
+never receive wallet addresses, NFT targets or signed transactions. Override
+them when desired:
 
-A SeaDrop mint uses roughly **135,000 gas** for quantity 1.
+```dotenv
+SEADROP_REFERENCE_RPC_ETHEREUM=https://your-ethereum-reference.example
+SEADROP_REFERENCE_RPC_BASE=https://your-base-reference.example
+```
 
----
+If the two references disagree or Robinhood does not match them after immutable
+normalization, the program exits before signing.
 
-## What it protects you from
+## Final preflight and timing
 
-Each of these is checked *before* anything is broadcast:
+For a future on-chain stage, the default flow is:
 
-- **Ceiling below the base fee** — rejected by every node. Can't be entered.
-- **Tip above the ceiling** — invalid under EIP-1559. Can't be entered.
-- **Wallet can't cover the upfront reservation** — refuses to fire and tells you
-  the ceiling you *can* afford.
-- **Firing before the stage opens** — SeaDrop reverts with `NotActive` and burns
-  gas. "Fire now" isn't offered when the stage opens later.
-- **Wrong network** — every RPC is checked for its chain ID; any on the wrong
-  chain is dropped rather than blasted at.
-- **Quantity above the per-wallet cap** — warned before you fire.
+```text
+T-5s   verify runtime; refresh drop, base fee, nonce, balances and mint stats
+       filter wallets; sign and serialize eligible transactions
+T-1.5s warm the exact approved RPC endpoints
+T0     write the prebuilt raw transactions to all approved endpoints in parallel
+```
 
-If a transaction is rejected by every endpoint, it says so plainly instead of
-waiting for a receipt that will never exist.
+If the project moves its on-chain start time later, the tool reschedules and
+performs the full final preflight again at the new T-5. If price, fee recipient
+or calldata changes after confirmation, it aborts because new user authorization
+would be required.
 
----
+Timing values are configurable:
 
-## Supported chains
+```dotenv
+PREFLIGHT_LEAD_MS=5000
+CONNECTION_WARM_LEAD_MS=1500
+```
 
-| Chain | Chain ID | Explorer |
-|---|---|---|
-| Ethereum | 1 | etherscan.io |
-| Base | 8453 | basescan.org |
-| Robinhood Chain | 4663 | robinhoodchain.blockscout.com |
+For many wallets or slow RPCs, increase `PREFLIGHT_LEAD_MS` so the final reads and
+signatures finish before warm-up.
 
-To add another, append one entry to [`src/chains.ts`](src/chains.ts) — no other
-code changes needed.
+## Network timeouts
 
----
+Defaults:
 
-## Security
+```dotenv
+RPC_READ_TIMEOUT_MS=5000
+RPC_SEND_TIMEOUT_MS=3000
+RPC_WARM_TIMEOUT_MS=1200
+RPC_RECEIPT_TIMEOUT_MS=2200
+RPC_RECEIPT_POLL_MS=350
+OPENSEA_HTTP_TIMEOUT_MS=8000
+```
 
-- Private keys are pasted at run time, kept in memory, and **never written to
-  disk or transmitted anywhere** except as a locally-signed transaction.
-- `.env`, `wallets/` and `*.key` are all git-ignored.
-- Use dedicated hot wallets funded with only what you intend to spend.
-- Read [`src/local-mint.ts`](src/local-mint.ts) if you want to verify exactly what
-  gets signed and sent — it's about 150 lines.
+A timed-out `eth_sendRawTransaction` is ambiguous: bytes may have reached the
+node even when its response was lost. The tool therefore continues querying the
+receipt for the locally computed hash instead of incorrectly reporting that the
+transaction was never broadcast.
 
----
+## Gas and balance checks
 
-## Allowlist / FCFS mints
+The worst-case node reservation per wallet is:
 
-Not supported here, and it isn't an oversight. An allowlist stage uses SeaDrop's
-`mintSigned()`, which needs a signature that OpenSea generates per wallet — that
-genuinely requires an authenticated OpenSea session. There's no way to build it
-from on-chain data, which is the whole premise of this tool.
+```text
+mint value + gasLimit × maxFeePerGas
+```
+
+The final preflight removes wallets below this amount. It also refuses to sign if
+the configured max fee is below the latest base-fee floor. The max fee remains a
+user-approved ceiling; the tool never silently raises it.
+
+## Tests
+
+```bash
+npm test
+```
+
+The test suite covers private-RPC isolation and endpoint classification, wallet
+filtering, aggregate supply protection, request and response-body timeouts,
+JSON-RPC error preservation, and the official SeaDrop immutable layout.
+
+## Security properties
+
+- Private keys are accepted only through hidden terminal input.
+- Keys remain in process memory and are not written to disk.
+- RPC URLs are masked before display; query strings and credentials are removed.
+- The transaction destination is the verified SeaDrop singleton.
+- Mint calldata, value and fee recipient are rebuilt from chain state.
+- Only wallets that pass the final preflight are signed.
+- `.env`, `wallets/`, `keys.txt` and `*.key` are git-ignored.
+
+The operating system, Node.js runtime, npm dependencies and RPC providers remain
+part of the trust boundary. Pin the audited Git commit and use dedicated wallets.
 
 ## License
 

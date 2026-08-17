@@ -1,16 +1,18 @@
-// Interactive public-mint wizard.
-//
-// Every transaction here is built from on-chain SeaDrop state — price, fee
-// recipient and per-wallet cap all come from the contract — so no OpenSea
-// account, token or API key is involved in the mint itself.
-//
-// Nothing is written to disk: pasted keys live in memory for the run only.
+// Interactive hardened public-mint wizard.
 
 import chalk from "chalk";
-import { JsonRpcProvider, Wallet, formatEther, getAddress, isAddress } from "ethers";
+import {
+  Wallet,
+  formatEther,
+  getAddress,
+  isAddress,
+} from "ethers";
 import { CHAINS, ChainProfile, resolveChain } from "./chains";
+import { getBalance, getCurrentFeeFloor } from "./chain-state";
+import { localPublicSnipe, TimingMode } from "./local-mint";
 import { parseNftLink } from "./nft-link";
-import { resolveSlug } from "./slug-resolver";
+import { askChoice, askHidden, askNumber, askText, askYesNo, closePrompts } from "./prompt";
+import { parseRpcEndpoints } from "./rpc-blast";
 import {
   maskRpc,
   planRpcs,
@@ -18,450 +20,477 @@ import {
   resolveRpcsForChain,
   toRpcUrl,
 } from "./rpc-resolver";
-import { parseRpcEndpoints } from "./rpc-blast";
-import { buildLocalMintPlan, LocalMintPlan } from "./seadrop-public";
-import { localPublicSnipe } from "./local-mint";
+import { buildLocalMintPlan } from "./seadrop-public";
+import { verifySeaDropRuntime } from "./seadrop-runtime";
+import { resolveSlug } from "./slug-resolver";
 import { istTimeToDate, toIST } from "./time-format";
-import { askChoice, askHidden, askNumber, askText, askYesNo, closePrompts } from "./prompt";
 
 export async function runWizard(): Promise<void> {
   printBanner();
 
-  // ── 1. Private keys ───────────────────────────────────────────────────
   const walletKeys = await promptKeys();
-
-  // ── 2. Chain ──────────────────────────────────────────────────────────
   let chainKey = await askChoice<string>(
     "Which chain?",
-    CHAINS.map((c) => ({ label: c.name, value: c.key, hint: `chain id ${c.chainId}` })),
+    CHAINS.map((chain) => ({
+      label: chain.name,
+      value: chain.key,
+      hint: `chain id ${chain.chainId}`,
+    })),
     Math.max(
       0,
-      CHAINS.findIndex((c) => c.key === (process.env.CHAIN || "base").toLowerCase())
+      CHAINS.findIndex(
+        (chain) => chain.key === (process.env.CHAIN || "base").toLowerCase()
+      )
     )
   );
 
-  // ── 3. Quantity ───────────────────────────────────────────────────────
   const quantity = await promptQuantity(walletKeys.length);
-
-  // ── 4. NFT link ───────────────────────────────────────────────────────
   const target = await promptTarget(chainKey);
-  const nftContract = target.contract;
   chainKey = target.chainKey;
-  const chainProfile = resolveChain(chainKey)!;
+  const chain = resolveChain(chainKey)!;
 
-  // ── 5. RPC endpoints ──────────────────────────────────────────────────
-  const manualRpcs = await promptRpc(chainProfile);
-  const { urls: candidateRpcs, source } = resolveRpcsForChain(chainKey, manualRpcs);
-  console.log(chalk.gray(`  Source: ${source}`));
-  console.log(chalk.gray(`  Checking ${candidateRpcs.length} endpoint(s)...`));
+  const manualRpcs = await promptRpc(chain);
+  const resolved = resolveRpcsForChain(chainKey, manualRpcs);
+  console.log(chalk.gray(`  Source: ${resolved.source}`));
+  console.log(chalk.gray(`  Checking ${resolved.urls.length} endpoint(s)...`));
 
-  const plan = await planRpcs(candidateRpcs, chainProfile.chainId);
-
-  for (const bad of plan.dropped) {
-    const wrong = resolveChain(bad.chainId);
+  const rpcPlan = await planRpcs(
+    resolved.urls,
+    chain.chainId,
+    resolved.trustedSendOnly
+  );
+  for (const dropped of rpcPlan.dropped) {
     console.log(
-      chalk.red(`    ✗ ${labelOf(bad.url)} is chain ${bad.chainId}${wrong ? ` (${wrong.name})` : ""} — dropped`)
+      chalk.red(
+        `    ✗ ${labelOf(dropped.url)} reported chain ${dropped.chainId} — dropped`
+      )
     );
   }
-  for (const ep of parseRpcEndpoints(plan.urls)) {
-    const failure = plan.failures.find((f) => f.url === ep.url);
-    if (failure) {
-      const benign = /not allowed|does not exist|not supported|method not found/i.test(failure.message);
-      console.log(
-        benign
-          ? chalk.gray(`    • ${ep.label}  (send-only)`)
-          : chalk.yellow(`    ⚠ ${ep.label}  ${failure.message.slice(0, 90)}`)
-      );
-    } else {
-      console.log(chalk.green(`    ✓ ${ep.label}`));
-    }
+  for (const failure of rpcPlan.failures) {
+    console.log(
+      chalk.yellow(
+        `    ✗ ${labelOf(failure.url)} unusable: ${failure.message.slice(0, 120)}`
+      )
+    );
+  }
+  for (const url of rpcPlan.queryUrls) {
+    console.log(chalk.green(`    ✓ ${labelOf(url)} read + send`));
+  }
+  for (const url of rpcPlan.sendOnly) {
+    console.log(chalk.green(`    ✓ ${labelOf(url)} trusted send-only`));
   }
 
-  if (plan.urls.length === 0) {
-    throw new Error(`No usable RPC endpoint for ${chainProfile.name}`);
+  if (!rpcPlan.verified || rpcPlan.queryUrls.length === 0) {
+    throw new Error(
+      `No RPC endpoint verified chain id ${chain.chainId}; continuing would risk signing for the wrong network`
+    );
   }
-  if (!plan.verified) {
-    console.log(chalk.yellow(`  ⚠ No endpoint confirmed chain id ${chainProfile.chainId}.`));
-    if (!(await askYesNo("Continue anyway?", false))) {
-      throw new Error("Aborted — could not verify the RPC chain");
-    }
-  } else {
-    console.log(chalk.green(`  ✓ Confirmed chain id ${chainProfile.chainId} (${chainProfile.name})`));
+  if (rpcPlan.urls.length === 0) {
+    throw new Error(`No usable RPC endpoint for ${chain.name}`);
   }
-  const rpcUrls = plan.urls;
 
-  // ── 6. Read the public drop from chain ────────────────────────────────
+  const queryRpc = rpcPlan.queryUrls[0];
+
+  console.log(chalk.bold.white("\nSeaDrop runtime"));
+  console.log(
+    chalk.gray(
+      "  Comparing selected-chain bytecode with official Ethereum and Base references..."
+    )
+  );
+  const runtimeReport = await verifySeaDropRuntime(queryRpc, chain);
+  console.log(
+    chalk.green(
+      `  ✓ Official runtime verified (${runtimeReport.selected.byteLength} bytes, normalized ${shortHash(
+        runtimeReport.referenceNormalizedHash
+      )})`
+    )
+  );
+
   console.log(chalk.bold.white("\nDrop"));
-  const mintPlan = await buildLocalMintPlan(rpcUrls[0], nftContract, quantity);
+  const mintPlan = await buildLocalMintPlan(queryRpc, target.contract, quantity);
   if (!mintPlan) {
     throw new Error(
-      `No SeaDrop public drop readable for ${nftContract} on ${chainProfile.name}.\n` +
-        "  Either it isn't a SeaDrop collection, or it keeps its drop config on the token contract."
+      `No SeaDrop public drop readable for ${target.contract} on ${chain.name}`
     );
   }
 
-  const drop = mintPlan.drop;
-  const startsAt = new Date(drop.startTime * 1000);
-  const endsAt = new Date(drop.endTime * 1000);
-  const live = Date.now() >= startsAt.getTime() && Date.now() < endsAt.getTime();
+  const now = Date.now();
+  const startsAt = new Date(mintPlan.drop.startTime * 1_000);
+  const endsAt = new Date(mintPlan.drop.endTime * 1_000);
+  if (mintPlan.drop.maxTotalMintableByWallet <= 0) {
+    throw new Error("Public drop wallet cap is zero; mintPublic would always revert");
+  }
+  if (quantity > mintPlan.drop.maxTotalMintableByWallet) {
+    throw new Error(
+      `Quantity ${quantity} exceeds the on-chain wallet cap ${mintPlan.drop.maxTotalMintableByWallet}`
+    );
+  }
+  if (now > endsAt.getTime()) {
+    throw new Error(`Public stage ended at ${toIST(endsAt)} IST`);
+  }
 
-  console.log(chalk.green("  ✓ Built calldata from on-chain SeaDrop — no OpenSea token needed"));
+  const live = now >= startsAt.getTime() && now <= endsAt.getTime();
+  console.log(chalk.green("  ✓ Calldata built from current on-chain SeaDrop state"));
   console.log(chalk.gray(`    Fee recipient: ${mintPlan.feeRecipient}`));
   console.log(
     chalk.gray(
-      `    Price:         ${formatEther(drop.mintPrice)} × ${quantity} = ${formatEther(mintPlan.value)} per wallet`
+      `    Price:         ${formatEther(mintPlan.drop.mintPrice)} × ${quantity} = ${formatEther(
+        mintPlan.value
+      )} per wallet`
     )
   );
-  console.log(chalk.gray(`    Max per wallet: ${drop.maxTotalMintableByWallet || "unlimited"}`));
   console.log(
     chalk.gray(
-      `    Window:        ${toIST(startsAt)} → ${toIST(endsAt)} IST  ${live ? chalk.green("(live)") : chalk.yellow(`(opens in ${formatRemaining(startsAt.getTime() - Date.now())})`)}`
+      `    Max/wallet:    ${mintPlan.drop.maxTotalMintableByWallet}`
+    )
+  );
+  console.log(
+    chalk.gray(
+      `    Window:        ${toIST(startsAt)} → ${toIST(endsAt)} IST ${
+        live
+          ? chalk.green("(live)")
+          : chalk.yellow(`(opens in ${formatRemaining(startsAt.getTime() - now)})`)
+      }`
     )
   );
 
-  if (drop.maxTotalMintableByWallet > 0 && quantity > drop.maxTotalMintableByWallet) {
-    console.log(
-      chalk.yellow(`  ⚠ This drop allows only ${drop.maxTotalMintableByWallet} per wallet — ${quantity} will revert.`)
-    );
-  }
-  if (Date.now() >= endsAt.getTime()) {
-    console.log(chalk.yellow("  ⚠ This public stage has already ended on-chain."));
-  }
-
-  // ── 7. Gas ────────────────────────────────────────────────────────────
-  const provider = new JsonRpcProvider(rpcUrls[0]);
   console.log(chalk.bold.white("\nGas"));
-  const baseFeeGwei = await currentBaseFeeGwei(provider);
-  if (baseFeeGwei !== null) {
-    console.log(chalk.gray(`  Network base fee right now: ${baseFeeGwei.toFixed(6)} gwei`));
-  }
+  const currentFeeFloor = await getCurrentFeeFloor(queryRpc);
+  const currentFeeGwei = Number(currentFeeFloor) / 1e9;
+  console.log(chalk.gray(`  Current fee floor: ${currentFeeGwei.toFixed(6)} gwei`));
 
-  const envMaxFee = Number(process.env.MAX_FEE_PER_GAS || (chainKey === "ethereum" ? 80 : 2));
-  const envPriority = Number(process.env.MAX_PRIORITY_FEE || (chainKey === "ethereum" ? 5 : 0.05));
-
-  // A ceiling under the base fee is rejected outright by every node, so it must
-  // not be enterable at all.
-  let defaultMaxFee = envMaxFee;
-  if (baseFeeGwei !== null) {
-    const suggested = Math.ceil((baseFeeGwei * 2 + envPriority) * 1000) / 1000;
-    if (envMaxFee < baseFeeGwei) defaultMaxFee = suggested;
-    console.log(chalk.gray(`  Must be at least ${baseFeeGwei.toFixed(6)} gwei; ${suggested} gives room to spare.`));
-  }
-
-  const maxFeeGwei = await askNumber("Max fee per gas (gwei) — your ceiling", defaultMaxFee, {
-    min: baseFeeGwei ?? 0,
-  });
-
-  // EIP-1559 caps the tip at the ceiling; ethers refuses to sign otherwise.
-  const priorityDefault = Math.min(envPriority, maxFeeGwei);
-  const priorityGwei = await askNumber("Priority fee / tip (gwei)", priorityDefault, {
-    min: 0,
-    max: maxFeeGwei,
-  });
-
+  const envMaxFee = envNumber(
+    "MAX_FEE_PER_GAS",
+    chainKey === "ethereum" ? 80 : 2
+  );
+  const envPriority = envNumber(
+    "MAX_PRIORITY_FEE",
+    chainKey === "ethereum" ? 5 : 0.05
+  );
+  const suggestedMax = Math.max(
+    envMaxFee,
+    Math.ceil((currentFeeGwei * 2 + envPriority) * 1_000) / 1_000
+  );
+  const maxFeeGwei = await askNumber(
+    "Max fee per gas (gwei) — hard ceiling",
+    suggestedMax,
+    { min: currentFeeGwei }
+  );
+  const priorityGwei = await askNumber(
+    "Priority fee / tip (gwei)",
+    Math.min(envPriority, maxFeeGwei),
+    { min: 0, max: maxFeeGwei }
+  );
+  const gasLimit = Math.floor(
+    await askNumber(
+      "Gas limit",
+      Number.parseInt(process.env.GAS_LIMIT || "250000", 10) || 250_000,
+      { min: 21_000, max: 5_000_000, integer: true }
+    )
+  );
   const maxFeePerGas = gweiToWei(maxFeeGwei);
   const maxPriorityFee = gweiToWei(priorityGwei);
-  const gasLimit = parseInt(process.env.GAS_LIMIT || "0", 10) || 250_000;
 
-  // ── 8. Timing ─────────────────────────────────────────────────────────
-  const { targetStart, timingLabel } = await promptTiming(drop.startTime);
+  const timing = await promptTiming(mintPlan.drop.startTime, mintPlan.drop.endTime);
 
-  // ── 9. Balances + affordability ───────────────────────────────────────
-  console.log(chalk.bold.white("\nWallets"));
-  const wallets = walletKeys.map((k) => new Wallet(k));
-  const balances = await Promise.all(
-    wallets.map((w) => provider.getBalance(w.address).catch(() => null))
+  console.log(chalk.bold.white("\nWallet preview"));
+  const wallets = walletKeys.map((key) => new Wallet(key));
+  const previewBalances = await Promise.allSettled(
+    wallets.map((wallet) => getBalance(queryRpc, wallet.address))
   );
-  const symbol = chainProfile.nativeSymbol;
-
-  // Nodes reserve gasLimit × maxFee + value upfront and reject if the balance
-  // falls short, regardless of the far smaller amount actually spent.
   const required = BigInt(gasLimit) * maxFeePerGas + mintPlan.value;
-
-  wallets.forEach((w, i) => {
-    const bal = balances[i];
-    const text = bal === null ? "balance unavailable" : `${Number(formatEther(bal)).toFixed(6)} ${symbol}`;
-    const short = bal !== null && bal < required;
-    const line = `  [W${i}] ${w.address}  ${text}`;
-    console.log(short ? chalk.red(`${line}  ✗ needs ${formatEther(required)}`) : chalk.gray(line));
-  });
-
-  const shortWallets = wallets.filter((_, i) => balances[i] !== null && (balances[i] as bigint) < required);
-  if (shortWallets.length > 0) {
-    console.log(
-      chalk.gray(
-        `\n  Nodes require gasLimit × maxFee${mintPlan.value > 0n ? " + mint price" : ""} = ${formatEther(required)} ${symbol} held per wallet.`
-      )
-    );
-    const poorest = balances
-      .filter((b): b is bigint => b !== null)
-      .reduce((a, b) => (a < b ? a : b));
-    const affordable = Number((poorest - mintPlan.value) / BigInt(gasLimit)) / 1e9;
-    if (affordable > 0) {
+  wallets.forEach((wallet, index) => {
+    const result = previewBalances[index];
+    if (result.status === "rejected") {
       console.log(
-        chalk.yellow(`  Either fund the wallets, or re-run with a max fee at or below ${affordable.toFixed(4)} gwei.`)
+        chalk.yellow(
+          `  [W${index}] ${wallet.address} balance unavailable now; final T-5 preflight will decide`
+        )
       );
+      return;
     }
-    if (shortWallets.length === wallets.length) {
-      throw new Error("Every wallet is underfunded — nothing could be broadcast.");
-    }
-    console.log(chalk.yellow("  The remaining wallet(s) can still fire."));
-  }
-
-  // ── 10. Confirm ───────────────────────────────────────────────────────
-  console.log(chalk.bold.white("\n──────── READY ────────"));
-  line("Chain", `${chainProfile.name} (${chainProfile.chainId})`);
-  line("RPC", `${labelOf(rpcUrls[0])} + ${rpcUrls.length - 1} more`);
-  line("Target", target.label);
-  line("Contract", nftContract);
-  line("Wallets", `${wallets.length}`);
-  line("Quantity", `${quantity} per wallet → ${quantity * wallets.length} total`);
-  line(
-    "Mint cost",
-    `${formatEther(mintPlan.value)} per wallet → ${formatEther(mintPlan.value * BigInt(wallets.length))} total (+ gas)`
+    const enough = result.value >= required;
+    const text = `  [W${index}] ${wallet.address} ${formatEther(result.value)} ${chain.nativeSymbol}`;
+    console.log(
+      enough
+        ? chalk.gray(text)
+        : chalk.yellow(
+            `${text} — currently below worst-case requirement ${formatEther(required)}`
+          )
+    );
+  });
+  console.log(
+    chalk.gray(
+      "  Final eligibility is recalculated immediately before signing; ineligible wallets are skipped."
+    )
   );
+
+  console.log(chalk.bold.white("\n──────── READY ────────"));
+  line("Chain", `${chain.name} (${chain.chainId})`);
+  line("RPC", `${rpcPlan.queryUrls.length} query + ${rpcPlan.sendOnly.length} send-only`);
+  line("Fallback", manualRpcs.length > 0 || privateRpcsFromEnv(chain.key).length > 0 ? "disabled" : "public-only mode");
+  line("Target", target.label);
+  line("Contract", target.contract);
+  line("Wallets", `${wallets.length} loaded; final count determined at T-5`);
+  line("Quantity", `${quantity} per eligible wallet`);
+  line("Mint cost", `${formatEther(mintPlan.value)} per eligible wallet (+ gas)`);
   line("Gas", `${maxFeeGwei} / ${priorityGwei} gwei · limit ${gasLimit}`);
-  line("Timing", timingLabel);
+  line("Timing", timing.label);
+  line("Runtime", shortHash(runtimeReport.referenceNormalizedHash));
   console.log(chalk.bold.white("───────────────────────"));
 
   if (!(await askYesNo(chalk.bold("Fire?"), false))) {
-    console.log(chalk.yellow("\n  Aborted — nothing was sent.\n"));
+    console.log(chalk.yellow("\n  Aborted — nothing was signed or sent.\n"));
     closePrompts();
     return;
   }
 
-  // Hand stdin back so readline never interleaves with the blast logging.
   closePrompts();
-
   await localPublicSnipe({
-    nftContract,
+    nftContract: target.contract,
     quantity,
     walletKeys,
-    rpcUrls,
+    rpcUrls: rpcPlan.urls,
+    queryUrls: rpcPlan.queryUrls,
+    sendOnlyUrls: rpcPlan.sendOnly,
     maxFeePerGas,
     maxPriorityFee,
     gasLimit,
-    targetStart,
-    plan: mintPlan,
+    targetStart: timing.targetStart,
+    timingMode: timing.mode,
+    initialPlan: mintPlan,
+    chain,
+    expectedSeaDropNormalizedHash: runtimeReport.referenceNormalizedHash,
   });
 }
 
-// ── Steps ───────────────────────────────────────────────────────────────
-
 async function promptKeys(): Promise<string[]> {
   console.log(chalk.bold.white("Private keys"));
-  console.log(chalk.gray("  Paste one key per line — typing is hidden. Blank line when done."));
-  console.log(chalk.gray("  Each key is confirmed by its wallet address. Nothing is saved to disk."));
+  console.log(chalk.gray("  Paste one dedicated hot-wallet key per line. Blank line finishes."));
+  console.log(chalk.gray("  Input is hidden and keys are never written to disk."));
 
   const keys: string[] = [];
   const seen = new Set<string>();
-
   for (;;) {
     const raw = await askHidden(chalk.gray(`  › key ${keys.length + 1}: `));
     if (!raw) {
       if (keys.length === 0) {
-        console.log(chalk.red("  ✗ Need at least one key."));
+        console.log(chalk.red("  ✗ At least one key is required."));
         continue;
       }
       break;
     }
 
     const normalized = raw.startsWith("0x") ? raw : `0x${raw}`;
-    let wallet: Wallet;
     try {
-      wallet = new Wallet(normalized);
+      const wallet = new Wallet(normalized);
+      const key = wallet.address.toLowerCase();
+      if (seen.has(key)) {
+        console.log(chalk.yellow(`  ↷ Duplicate ${short(wallet.address)} skipped.`));
+        continue;
+      }
+      seen.add(key);
+      keys.push(normalized);
+      console.log(chalk.green(`  ✓ [W${keys.length - 1}] ${wallet.address}`));
     } catch {
-      console.log(chalk.red("  ✗ Not a valid private key — try again."));
-      continue;
+      console.log(chalk.red("  ✗ Invalid private key."));
     }
-
-    if (seen.has(wallet.address.toLowerCase())) {
-      console.log(chalk.yellow(`  ⚠ Duplicate of ${short(wallet.address)} — skipped.`));
-      continue;
-    }
-    seen.add(wallet.address.toLowerCase());
-    keys.push(normalized);
-    console.log(chalk.green(`  ✓ [W${keys.length - 1}] ${wallet.address}`));
   }
-
-  console.log(chalk.gray(`  ${keys.length} wallet(s) loaded.`));
   return keys;
 }
 
 async function promptQuantity(walletCount: number): Promise<number> {
   console.log(chalk.bold.white("\nQuantity"));
-  const qty = await askNumber("NFTs per wallet", 1, { min: 1, max: 100 });
+  const quantity = await askNumber("NFTs per wallet", 1, {
+    min: 1,
+    max: 100,
+    integer: true,
+  });
   if (walletCount > 1) {
-    console.log(chalk.gray(`  → ${qty} × ${walletCount} wallets = ${qty * walletCount} total`));
+    console.log(
+      chalk.gray(`  Up to ${quantity * walletCount} total before final filtering.`)
+    );
   }
-  return Math.floor(qty);
+  return quantity;
 }
 
 async function promptTarget(
   chainKey: string
 ): Promise<{ contract: string; label: string; chainKey: string }> {
   console.log(chalk.bold.white("\nNFT target"));
-  console.log(chalk.gray("  Paste the OpenSea link (collection or item), a slug, or the contract address."));
-
+  console.log(chalk.gray("  Paste an OpenSea link, slug, or raw contract address."));
   let activeChain = chainKey;
 
   for (;;) {
     const raw = await askText("NFT link");
-    if (!raw) {
-      console.log(chalk.red("  ✗ Paste a link, slug, or address."));
-      continue;
-    }
+    if (!raw) continue;
 
     let parsed;
     try {
       parsed = parseNftLink(raw);
-    } catch (err: any) {
-      console.log(chalk.red(`  ✗ ${err.message}`));
+    } catch (err: unknown) {
+      console.log(chalk.red(`  ✗ ${messageOf(err)}`));
       continue;
     }
 
-    if (parsed.chainHint && parsed.chainHint !== activeChain && resolveChain(parsed.chainHint)) {
+    if (
+      parsed.chainHint &&
+      parsed.chainHint !== activeChain &&
+      resolveChain(parsed.chainHint)
+    ) {
       const hinted = resolveChain(parsed.chainHint)!;
-      console.log(
-        chalk.yellow(`  ⚠ This link points at ${hinted.name}, but you selected ${resolveChain(activeChain)!.name}.`)
-      );
-      if (await askYesNo(`Switch to ${hinted.name}?`, true)) {
+      if (await askYesNo(`Link points to ${hinted.name}. Switch chain?`, true)) {
         activeChain = hinted.key;
-        console.log(chalk.green(`  ✓ Chain switched to ${hinted.name}`));
       }
     }
 
     if (parsed.kind === "address") {
       const normalized = normalizeAddress(parsed.value);
       if (!normalized) {
-        console.log(chalk.red(`  ✗ "${parsed.value}" is not a 20-byte address.`));
+        console.log(chalk.red("  ✗ Invalid 20-byte contract address."));
         continue;
       }
       if (normalized.checksumWarning) {
-        console.log(chalk.yellow("  ⚠ Mixed-case address whose EIP-55 checksum doesn't match — likely a typo."));
-        if (!(await askYesNo("Use it anyway?", false))) continue;
+        console.log(chalk.yellow("  ⚠ Mixed-case checksum is invalid."));
+        if (!(await askYesNo("Use this address anyway?", false))) continue;
       }
-      console.log(chalk.green(`  ✓ Contract ${normalized.address}`));
-      return { contract: normalized.address, label: short(normalized.address), chainKey: activeChain };
+      return {
+        contract: normalized.address,
+        label: short(normalized.address),
+        chainKey: activeChain,
+      };
     }
 
-    // Slug → address is a plain OpenSea REST lookup, which often answers without
-    // a key. Always try; a key only makes it reliable. The mint itself never
-    // touches OpenSea either way.
-    const apiKey = (process.env.OPENSEA_API_KEY || "").trim();
-
     try {
-      console.log(chalk.gray(`  Resolving slug "${parsed.value}"${apiKey ? "" : " (no API key — may be refused)"}...`));
-      const info = await resolveSlug(parsed.value, apiKey || undefined, activeChain);
-      const resolved = normalizeAddress(info.contractAddress);
-      if (!resolved) {
-        console.log(chalk.red(`  ✗ Unusable address returned: ${info.contractAddress}`));
-        continue;
-      }
-      console.log(chalk.green(`  ✓ ${info.name} → ${resolved.address}`));
+      const apiKey = process.env.OPENSEA_API_KEY?.trim() || undefined;
+      console.log(chalk.gray(`  Resolving slug "${parsed.value}"...`));
+      const info = await resolveSlug(parsed.value, apiKey, activeChain);
+      const normalized = normalizeAddress(info.contractAddress);
+      if (!normalized) throw new Error("OpenSea returned an invalid contract address");
       if (info.chain && resolveChain(info.chain) && info.chain !== activeChain) {
-        console.log(chalk.yellow(`  ⚠ Listed on "${info.chain}", not "${activeChain}".`));
-        if (await askYesNo(`Switch to ${resolveChain(info.chain)!.name}?`, true)) {
+        if (await askYesNo(`Collection is on ${info.chain}. Switch chain?`, true)) {
           activeChain = resolveChain(info.chain)!.key;
         }
       }
-      return { contract: resolved.address, label: info.name || parsed.value, chainKey: activeChain };
-    } catch (err: any) {
-      console.log(chalk.red(`  ✗ ${err.message}`));
-      console.log(
-        chalk.gray("    Paste the contract address (0x…) instead — that always works, no key needed.")
-      );
-      console.log(
-        chalk.gray("    Find it on the collection page under Details, or click any item: the address is in that URL.")
-      );
+      console.log(chalk.green(`  ✓ ${info.name} → ${normalized.address}`));
+      return {
+        contract: normalized.address,
+        label: info.name || parsed.value,
+        chainKey: activeChain,
+      };
+    } catch (err: unknown) {
+      console.log(chalk.red(`  ✗ ${messageOf(err)}`));
+      console.log(chalk.gray("    Paste the raw contract address to avoid this lookup."));
     }
   }
 }
 
 async function promptRpc(profile: ChainProfile): Promise<string[]> {
   console.log(chalk.bold.white("\nRPC endpoints"));
-  console.log(chalk.gray("  A private RPC (Alchemy / QuickNode / Infura) is what wins a contested mint."));
-  if (profile.rpc.alchemyHost) {
-    console.log(chalk.gray(`  Paste a full URL, or just your Alchemy key → https://${profile.rpc.alchemyHost}/v2/<key>`));
-  }
-  console.log(chalk.gray("  Comma-separate several to blast to all of them."));
+  console.log(
+    chalk.gray(
+      "  Private/manual endpoints are isolated: no public fallback will be appended."
+    )
+  );
+  console.log(chalk.gray("  Comma-separate every endpoint you explicitly want to receive the signed tx."));
 
   const fromEnv = privateRpcsFromEnv(profile.key);
   if (fromEnv.length > 0) {
-    console.log(chalk.gray(`  .env already has: ${fromEnv.map(maskRpc).join(", ")}`));
-    console.log(chalk.gray("  Blank = keep the .env value."));
+    console.log(chalk.gray(`  .env: ${fromEnv.map(maskRpc).join(", ")}`));
+    console.log(chalk.gray("  Blank keeps exactly those endpoints."));
   } else {
-    console.log(chalk.yellow(`  Nothing in .env for ${profile.name}. Blank = public nodes only.`));
+    console.log(
+      chalk.yellow(
+        `  No private endpoint configured. Blank uses only built-in public endpoints for ${profile.name}.`
+      )
+    );
   }
 
   for (;;) {
     const raw = await askText(`RPC for ${profile.name}`);
-    if (!raw) return fromEnv;
-
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (!raw) return [];
+    const parts = raw
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
     const urls: string[] = [];
-    let bad = false;
+    let invalid = false;
     for (const part of parts) {
       const url = toRpcUrl(part, profile.key);
       if (!url) {
-        console.log(chalk.red(`  ✗ "${part}" is not a URL or a usable API key.`));
-        bad = true;
+        console.log(chalk.red(`  ✗ Invalid RPC URL or provider key: ${part}`));
+        invalid = true;
         break;
       }
       urls.push(url);
     }
-    if (bad || urls.length === 0) continue;
-
+    if (invalid || urls.length === 0) continue;
     for (const url of urls) console.log(chalk.green(`  ✓ ${maskRpc(url)}`));
     return urls;
   }
 }
 
 async function promptTiming(
-  startTime: number
-): Promise<{ targetStart: Date | null; timingLabel: string }> {
-  const startsInFuture = startTime * 1000 > Date.now();
-  const at = new Date(startTime * 1000);
+  startTime: number,
+  endTime: number
+): Promise<{ mode: TimingMode; targetStart: Date | null; label: string }> {
+  const now = Date.now();
+  const start = new Date(startTime * 1_000);
+  const end = new Date(endTime * 1_000);
+  const future = start.getTime() > now;
+  const choices: {
+    label: string;
+    value: TimingMode;
+    hint: string;
+  }[] = [];
 
-  const choices: { label: string; value: "wait" | "now" | "custom"; hint?: string }[] = [];
-  if (startsInFuture) {
-    // Firing before the on-chain start reverts with NotActive, so it isn't
-    // offered at all once a future start time is known.
+  if (future) {
     choices.push({
-      label: "Wait for the stage",
-      value: "wait",
-      hint: `${toIST(at)} IST · in ${formatRemaining(at.getTime() - Date.now())} · fires at T-0`,
+      label: "Wait for on-chain stage",
+      value: "stage",
+      hint: `${toIST(start)} IST; full T-5 refresh`,
     });
   } else {
-    choices.push({ label: "Fire now", value: "now", hint: "stage is already live" });
+    choices.push({
+      label: "Fire now",
+      value: "now",
+      hint: "stage is currently live",
+    });
   }
-  choices.push({ label: "Custom time", value: "custom", hint: "HH:MM, 24-hour IST, today" });
+  choices.push({
+    label: "Custom time",
+    value: "custom",
+    hint: "HH:MM IST today; must remain inside the on-chain window",
+  });
 
-  const pick = await askChoice("When should it fire?", choices, 0);
-
-  if (pick === "wait") return { targetStart: at, timingLabel: `wait for stage — ${toIST(at)} IST` };
-  if (pick === "now") return { targetStart: null, timingLabel: "fire immediately" };
+  const mode = await askChoice("When should it fire?", choices, 0);
+  if (mode === "stage") {
+    return { mode, targetStart: start, label: `on-chain start — ${toIST(start)} IST` };
+  }
+  if (mode === "now") return { mode, targetStart: null, label: "immediately" };
 
   for (;;) {
     const raw = await askText("Time (HH:MM, 24-hour IST)");
     try {
       const custom = istTimeToDate(raw);
-      if (custom.getTime() < startTime * 1000) {
-        console.log(chalk.bold.red(`  ✗ That is before the stage opens (${toIST(at)} IST) — it will revert.`));
-        if (!(await askYesNo("Use it anyway?", false))) continue;
+      if (custom.getTime() <= Date.now()) {
+        throw new Error("Custom time must be in the future");
       }
-      return { targetStart: custom, timingLabel: `custom — ${toIST(custom)} IST` };
-    } catch (err: any) {
-      console.log(chalk.red(`  ✗ ${err.message}`));
+      if (custom.getTime() < start.getTime() || custom.getTime() > end.getTime()) {
+        throw new Error(
+          `Custom time must be within ${toIST(start)} → ${toIST(end)} IST`
+        );
+      }
+      return { mode, targetStart: custom, label: `custom — ${toIST(custom)} IST` };
+    } catch (err: unknown) {
+      console.log(chalk.red(`  ✗ ${messageOf(err)}`));
     }
   }
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────
-
-// Accept an address in any case — explorer copy-pastes arrive case-mangled and
-// hard-failing is worse. A mixed-case string failing EIP-55 is the typo signal.
-function normalizeAddress(raw: string): { address: string; checksumWarning: boolean } | null {
+function normalizeAddress(
+  raw: string
+): { address: string; checksumWarning: boolean } | null {
   const value = raw.trim();
   if (!/^0x[0-9a-fA-F]{40}$/.test(value)) return null;
   const body = value.slice(2);
@@ -472,14 +501,10 @@ function normalizeAddress(raw: string): { address: string; checksumWarning: bool
   };
 }
 
-async function currentBaseFeeGwei(provider: JsonRpcProvider): Promise<number | null> {
-  try {
-    const fee = await provider.getFeeData();
-    const wei = fee.gasPrice ?? fee.maxFeePerGas;
-    return wei === null || wei === undefined ? null : Number(wei) / 1e9;
-  } catch {
-    return null;
-  }
+
+function envNumber(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 function gweiToWei(gwei: number): bigint {
@@ -487,17 +512,21 @@ function gweiToWei(gwei: number): bigint {
 }
 
 function formatRemaining(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+  const total = Math.max(0, Math.round(ms / 1_000));
+  const hours = Math.floor(total / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
 }
 
-function short(addr: string): string {
-  return addr.length > 12 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
+function short(value: string): string {
+  return value.length > 12 ? `${value.slice(0, 6)}…${value.slice(-4)}` : value;
+}
+
+function shortHash(value: string): string {
+  return `${value.slice(0, 10)}…${value.slice(-8)}`;
 }
 
 function labelOf(url: string): string {
@@ -505,7 +534,11 @@ function labelOf(url: string): string {
 }
 
 function line(label: string, value: string): void {
-  console.log(`  ${chalk.gray(label.padEnd(10))} ${chalk.white(value)}`);
+  console.log(`  ${chalk.gray(label.padEnd(11))} ${chalk.white(value)}`);
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function printBanner(): void {
@@ -513,8 +546,12 @@ function printBanner(): void {
     chalk.bold.cyan(`
 ╔═══════════════════════════════════════╗
 ║        NFT PUBLIC MINT SNIPER         ║
-║   On-chain calldata · no OpenSea      ║
+║  Verified runtime · final preflight   ║
 ╚═══════════════════════════════════════╝`)
   );
-  console.log(chalk.gray("  Public SeaDrop stages only. Ctrl+C to quit at any point.\n"));
+  console.log(
+    chalk.gray(
+      "  Public SeaDrop only. Dedicated low-balance hot wallets are strongly recommended.\n"
+    )
+  );
 }
