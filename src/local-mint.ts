@@ -14,6 +14,7 @@ import {
 import { warmConnections } from "./connection-warmer";
 import { filterEligibleWallets, WalletPreflightSnapshot } from "./preflight";
 import {
+  BatchBlastOutcome,
   blastBatchToAll,
   parseRpcEndpoints,
   prepareBatchBlast,
@@ -34,6 +35,7 @@ import {
 } from "./seadrop-public";
 import { verifySelectedRuntimeAgainstHash } from "./seadrop-runtime";
 import { waitForMintTime, waitUntil } from "./timer";
+import { WsBatchSender, maskWsUrl } from "./ws-batch-sender";
 
 export type TimingMode = "stage" | "custom" | "now";
 
@@ -53,6 +55,7 @@ export interface LocalSnipeOpts {
   chain: ChainProfile;
   expectedSeaDropNormalizedHash: string;
   expectedNftRuntimeHash: string;
+  wsSendUrls: string[];
 }
 
 const PREFLIGHT_LEAD_MS = envInt("PREFLIGHT_LEAD_MS", 5_000, 1_000, 60_000);
@@ -68,6 +71,26 @@ interface PreparedWalletTx {
   address: string;
   rawTx: string;
   txHash: string;
+}
+
+function mergeBatchOutcomes(
+  outcomeSets: BatchBlastOutcome[][]
+): BatchBlastOutcome[] {
+  const merged = new Map<number, BatchBlastOutcome>();
+  for (const outcomes of outcomeSets) {
+    for (const outcome of outcomes) {
+      const existing = merged.get(outcome.key);
+      if (existing) existing.results.push(...outcome.results);
+      else {
+        merged.set(outcome.key, {
+          key: outcome.key,
+          txHash: outcome.txHash,
+          results: [...outcome.results],
+        });
+      }
+    }
+  }
+  return [...merged.values()].sort((a, b) => a.key - b.key);
 }
 
 export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
@@ -100,7 +123,17 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
     }
   }
 
-  const warmResults = await warmConnections(broadcastUrls, opts.sendOnlyUrls);
+  const wsSenders = opts.wsSendUrls.map(
+    (url, index) => new WsBatchSender(url, `WSS[${index}] ${maskWsUrl(url)}`)
+  );
+  const [warmResults, wsWarmResults] = await Promise.all([
+    warmConnections(broadcastUrls, opts.sendOnlyUrls),
+    Promise.allSettled(
+      wsSenders.map((sender) =>
+        sender.connectAndVerify(opts.chain.chainId, RPC_WARM_TIMEOUT_MS)
+      )
+    ),
+  ]);
   const warmFailures = warmResults.filter((result) => !result.ok);
   for (const failure of warmFailures) {
     console.log(
@@ -109,6 +142,18 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
       )
     );
   }
+  const activeWsSenders = wsSenders.filter((sender, index) => {
+    const result = wsWarmResults[index];
+    if (result.status === "fulfilled") {
+      console.log(chalk.green(`  ✓ ${sender.label} connected and chain-verified`));
+      return true;
+    }
+    console.log(
+      chalk.yellow(`  ⚠ ${sender.label} unavailable: ${errorMessage(result.reason)}`)
+    );
+    sender.close();
+    return false;
+  });
   // Keep the exact user-approved broadcast set. A warm-up timeout neither adds
   // a fallback nor proves that a concurrent bounded send will fail.
 
@@ -140,14 +185,23 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
 
   const endpoints = parseRpcEndpoints(broadcastUrls);
   const dispatchStart = performance.now();
-  const { responsePromise } = blastBatchToAll(preparedBatch, endpoints);
+  const httpBlast = blastBatchToAll(preparedBatch, endpoints);
+  const wsResponsePromises = activeWsSenders.map((sender) =>
+    sender.sendBatch(preparedBatch)
+  );
+  const responsePromise = Promise.all([
+    httpBlast.responsePromise,
+    ...wsResponsePromises,
+  ]).then(mergeBatchOutcomes);
   const dispatchMs = performance.now() - dispatchStart;
   const stageStartMs = final.plan.drop.startTime * 1_000;
   const sinceStage = Math.max(0, Date.now() - stageStartMs);
 
   console.log(
     chalk.bold.green(
-      `  DISPATCHED ${prepared.length} tx(s) as ${endpoints.length} endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
+      `  DISPATCHED ${prepared.length} tx(s) as ${
+        endpoints.length + activeWsSenders.length
+      } endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
     )
   );
   for (const tx of prepared) {
@@ -218,6 +272,8 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
       );
     })
   );
+
+  for (const sender of activeWsSenders) sender.close();
 
   console.log(chalk.bold.white("\n===== HARDENED PUBLIC MINT COMPLETE =====\n"));
 }

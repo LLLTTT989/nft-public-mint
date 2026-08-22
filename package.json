@@ -10,7 +10,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "ts-node src/index.ts",
-    "test": "npm run build && node --test dist/preflight.test.js dist/rpc-blast.test.js dist/rpc-client.test.js dist/rpc-resolver.test.js dist/seadrop-layout.test.js"
+    "test": "npm run build && node --test dist/preflight.test.js dist/rpc-blast.test.js dist/rpc-client.test.js dist/rpc-resolver.test.js dist/seadrop-layout.test.js dist/ws-batch-sender.test.js"
   },
   "keywords": [
     "nft",

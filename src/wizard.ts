@@ -23,6 +23,7 @@ import {
   privateRpcsFromEnv,
   resolveRpcsForChain,
   toRpcUrl,
+  wsSendUrlsFromEnv,
 } from "./rpc-resolver";
 import { buildLocalMintPlan } from "./seadrop-public";
 import { verifySeaDropRuntime } from "./seadrop-runtime";
@@ -63,6 +64,7 @@ export async function runWizard(): Promise<void> {
     chain.chainId,
     resolved.trustedSendOnly
   );
+  const wsSendUrls = wsSendUrlsFromEnv(chain.key);
   for (const dropped of rpcPlan.dropped) {
     console.log(
       chalk.red(
@@ -82,6 +84,9 @@ export async function runWizard(): Promise<void> {
   }
   for (const url of rpcPlan.sendOnly) {
     console.log(chalk.green(`    ✓ ${labelOf(url)} trusted send-only`));
+  }
+  for (const url of wsSendUrls) {
+    console.log(chalk.green(`    ✓ ${labelOf(url)} WSS hot-send`));
   }
 
   if (!rpcPlan.verified || rpcPlan.queryUrls.length === 0) {
@@ -239,6 +244,7 @@ export async function runWizard(): Promise<void> {
   console.log(chalk.bold.white("\n──────── READY ────────"));
   line("Chain", `${chain.name} (${chain.chainId})`);
   line("RPC", `${rpcPlan.queryUrls.length} query + ${rpcPlan.sendOnly.length} send-only`);
+  line("WSS", wsSendUrls.length > 0 ? `${wsSendUrls.length} hot-send` : "disabled");
   line("Fallback", manualRpcs.length > 0 || privateRpcsFromEnv(chain.key).length > 0 ? "disabled" : "public-only mode");
   line("Target", target.label);
   line("Contract", target.contract);
@@ -274,6 +280,7 @@ export async function runWizard(): Promise<void> {
     chain,
     expectedSeaDropNormalizedHash: runtimeReport.referenceNormalizedHash,
     expectedNftRuntimeHash: nftRuntime.hash,
+    wsSendUrls,
   });
 }
 

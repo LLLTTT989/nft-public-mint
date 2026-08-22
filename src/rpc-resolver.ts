@@ -83,6 +83,18 @@ export function privateRpcsFromEnv(chainKey: string): string[] {
   return dedupe(matched);
 }
 
+export function wsSendUrlsFromEnv(chainKey: string): string[] {
+  return dedupe(splitList(process.env[`RPC_WS_URL_${chainKey.toUpperCase()}`])).filter(
+    (value) => {
+      try {
+        return new URL(value).protocol === "wss:";
+      } catch {
+        return false;
+      }
+    }
+  );
+}
+
 function trustedSendOnlyFrom(
   urls: string[],
   profile: ChainProfile

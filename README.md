@@ -33,6 +33,8 @@ paste a primary wallet key into any minting script.
 
 ## Install
 
+Node.js 22 or newer is required when the optional WSS hot-send path is enabled.
+
 ```bash
 git clone https://github.com/morsyxbt/nft-public-mint.git
 cd nft-public-mint
@@ -57,6 +59,7 @@ Configure one or more comma-separated endpoints:
 ```dotenv
 RPC_URL_BASE=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
 RPC_URL_ROBINHOOD=https://your-private-robinhood-rpc.example
+RPC_WS_URL_ROBINHOOD=wss://your-private-robinhood-rpc.example
 ```
 
 When either a manual value or a chain-specific `.env` value exists, that exact
@@ -69,6 +72,12 @@ https://your-private-rpc.example,https://mainnet-sequencer.base.org
 
 A wrong-chain endpoint is dropped. An endpoint that cannot prove its chain ID is
 dropped unless it is an explicitly entered, built-in trusted sequencer URL.
+
+For a rate-limited ten-wallet Robinhood run, use the public HTTP endpoint for
+the 30-item final read batch, QuickNode WSS for one ten-transaction hot-send
+batch, and the chain-operated sequencer as an independent HTTP send path. The
+WSS connection is opened and chain-verified before T0; a WSS failure degrades
+only that route and never blocks the HTTP routes.
 
 ## Runtime verification
 
@@ -106,7 +115,7 @@ For a future on-chain stage, the default flow is:
 T-5s   verify runtime; refresh drop, base fee, nonce, balances and mint stats
        in one bounded JSON-RPC batch; filter wallets; sign and serialize
        eligible transactions
-T-1.5s warm the exact approved RPC endpoints
+T-1.5s warm the exact approved HTTP endpoints and chain-verify WSS
 T0     write one prebuilt JSON-RPC batch per endpoint; each batch contains every
        eligible wallet transaction
 ```
