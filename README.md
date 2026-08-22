@@ -104,7 +104,8 @@ For a future on-chain stage, the default flow is:
 
 ```text
 T-5s   verify runtime; refresh drop, base fee, nonce, balances and mint stats
-       filter wallets; sign and serialize eligible transactions
+       in one bounded JSON-RPC batch; filter wallets; sign and serialize
+       eligible transactions
 T-1.5s warm the exact approved RPC endpoints
 T0     write one prebuilt JSON-RPC batch per endpoint; each batch contains every
        eligible wallet transaction
@@ -163,8 +164,9 @@ npm test
 ```
 
 The test suite covers private-RPC isolation and endpoint classification, wallet
-filtering, aggregate supply protection, request and response-body timeouts,
-JSON-RPC error preservation, and the official SeaDrop immutable layout.
+filtering, aggregate supply protection, batched wallet preflight, request and
+response-body timeouts, JSON-RPC error preservation, and the official SeaDrop
+immutable layout.
 
 ## Security properties
 

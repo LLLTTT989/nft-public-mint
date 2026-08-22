@@ -163,8 +163,16 @@ export async function fetchMintStats(
   minter: string,
   timeoutMs = RPC_READ_TIMEOUT_MS
 ): Promise<MintStats> {
-  const data = NFT_IFACE.encodeFunctionData("getMintStats", [minter]);
+  const data = encodeMintStatsCall(minter);
   const raw = await ethCall(rpcUrl, nftContract, data, timeoutMs);
+  return decodeMintStatsResult(raw);
+}
+
+export function encodeMintStatsCall(minter: string): string {
+  return NFT_IFACE.encodeFunctionData("getMintStats", [minter]);
+}
+
+export function decodeMintStatsResult(raw: string): MintStats {
   const decoded = NFT_IFACE.decodeFunctionResult("getMintStats", raw);
   return {
     minterNumMinted: BigInt(decoded[0]),

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   RpcRequestError,
   fetchTextWithTimeout,
+  rpcBatchRequest,
   rpcRequest,
 } from "./rpc-client";
 
@@ -76,6 +77,37 @@ test("fetchTextWithTimeout also bounds a stalled response body", async () => {
       (error: unknown) =>
         error instanceof RpcRequestError && error.options.timedOut === true
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("rpcBatchRequest uses one HTTP request and preserves per-item failures", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url, init) => {
+    calls += 1;
+    const requests = JSON.parse(String(init?.body)) as Array<{ id: number }>;
+    assert.equal(requests.length, 3);
+    return new Response(
+      JSON.stringify([
+        { jsonrpc: "2.0", id: 1, result: "0x01" },
+        { jsonrpc: "2.0", id: 2, error: { code: -32007, message: "limited" } },
+      ]),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  try {
+    const outcomes = await rpcBatchRequest("https://example.invalid", [
+      { id: 1, method: "eth_getBalance", params: [] },
+      { id: 2, method: "eth_getBalance", params: [] },
+      { id: 3, method: "eth_getBalance", params: [] },
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(outcomes[0].result, "0x01");
+    assert.equal(outcomes[1].error?.options.code, -32007);
+    assert.match(outcomes[2].error?.message || "", /omitted id 3/);
   } finally {
     globalThis.fetch = originalFetch;
   }

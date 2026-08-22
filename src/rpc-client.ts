@@ -89,6 +89,112 @@ interface JsonRpcEnvelope<T> {
   };
 }
 
+export interface RpcBatchCall {
+  id: number;
+  method: string;
+  params?: unknown[];
+}
+
+export interface RpcBatchOutcome<T = unknown> {
+  id: number;
+  result?: T;
+  error?: RpcRequestError;
+}
+
+export async function rpcBatchRequest<T = unknown>(
+  url: string,
+  calls: RpcBatchCall[],
+  timeoutMs = RPC_READ_TIMEOUT_MS
+): Promise<RpcBatchOutcome<T>[]> {
+  if (calls.length === 0) throw new Error("Cannot send an empty JSON-RPC batch");
+  const ids = new Set<number>();
+  for (const call of calls) {
+    if (ids.has(call.id)) throw new Error(`Duplicate JSON-RPC batch id ${call.id}`);
+    ids.add(call.id);
+  }
+
+  const { response, text } = await fetchTextWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(
+        calls.map((call) => ({
+          jsonrpc: "2.0",
+          id: call.id,
+          method: call.method,
+          params: call.params || [],
+        }))
+      ),
+    },
+    timeoutMs,
+    "JSON-RPC batch"
+  );
+
+  let payloads: Array<JsonRpcEnvelope<T>>;
+  try {
+    const decoded = JSON.parse(text);
+    if (!Array.isArray(decoded)) throw new Error("not an array");
+    payloads = decoded as Array<JsonRpcEnvelope<T>>;
+  } catch {
+    throw new RpcRequestError(
+      `JSON-RPC batch returned HTTP ${response.status} with a non-array body`,
+      "batch",
+      { httpStatus: response.status }
+    );
+  }
+  if (!response.ok) {
+    throw new RpcRequestError(
+      `JSON-RPC batch returned HTTP ${response.status}`,
+      "batch",
+      { httpStatus: response.status }
+    );
+  }
+
+  const byId = new Map<number, JsonRpcEnvelope<T>>();
+  for (const payload of payloads) {
+    const id = Number(payload.id);
+    if (Number.isInteger(id)) byId.set(id, payload);
+  }
+
+  return calls.map((call) => {
+    const payload = byId.get(call.id);
+    if (!payload) {
+      return {
+        id: call.id,
+        error: new RpcRequestError(
+          `JSON-RPC batch omitted id ${call.id}`,
+          call.method
+        ),
+      };
+    }
+    if (payload.error) {
+      return {
+        id: call.id,
+        error: new RpcRequestError(
+          payload.error.message || `${call.method} failed with JSON-RPC error`,
+          call.method,
+          {
+            code: payload.error.code,
+            data: payload.error.data,
+            httpStatus: response.status,
+          }
+        ),
+      };
+    }
+    if (!("result" in payload)) {
+      return {
+        id: call.id,
+        error: new RpcRequestError(
+          `JSON-RPC batch id ${call.id} returned no result`,
+          call.method
+        ),
+      };
+    }
+    return { id: call.id, result: payload.result as T };
+  });
+}
+
 export async function rpcRequest<T>(
   url: string,
   method: string,

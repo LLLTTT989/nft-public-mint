@@ -7,10 +7,8 @@ import { performance } from "perf_hooks";
 import { Wallet, formatEther, keccak256 } from "ethers";
 import { ChainProfile, explorerTx } from "./chains";
 import {
-  getBalance,
   getCurrentFeeFloor,
   getLatestBlock,
-  getPendingNonce,
   getRuntimeCodeIdentity,
 } from "./chain-state";
 import { warmConnections } from "./connection-warmer";
@@ -21,11 +19,18 @@ import {
   prepareBatchBlast,
   waitForReceipt,
 } from "./rpc-blast";
-import { RPC_WARM_TIMEOUT_MS, envInt, errorMessage } from "./rpc-client";
+import {
+  RPC_WARM_TIMEOUT_MS,
+  RpcBatchOutcome,
+  envInt,
+  errorMessage,
+  rpcBatchRequest,
+} from "./rpc-client";
 import {
   LocalMintPlan,
   buildLocalMintPlan,
-  fetchMintStats,
+  decodeMintStatsResult,
+  encodeMintStatsCall,
 } from "./seadrop-public";
 import { verifySelectedRuntimeAgainstHash } from "./seadrop-runtime";
 import { waitForMintTime, waitUntil } from "./timer";
@@ -355,41 +360,10 @@ async function runFinalPreflight(opts: LocalSnipeOpts): Promise<{
       index,
       wallet: new Wallet(key),
     }));
-    const snapshots: WalletPreflightSnapshot[] = await Promise.all(
-      wallets.map(async ({ key, index, wallet }) => {
-        const errors: string[] = [];
-        const [balanceResult, nonceResult, statsResult] = await Promise.allSettled([
-          getBalance(queryRpc, wallet.address),
-          getPendingNonce(queryRpc, wallet.address),
-          fetchMintStats(queryRpc, opts.nftContract, wallet.address),
-        ]);
-
-        const balance =
-          balanceResult.status === "fulfilled" ? balanceResult.value : null;
-        const nonce = nonceResult.status === "fulfilled" ? nonceResult.value : null;
-        const mintStats =
-          statsResult.status === "fulfilled" ? statsResult.value : null;
-
-        if (balanceResult.status === "rejected") {
-          errors.push(`balance: ${errorMessage(balanceResult.reason)}`);
-        }
-        if (nonceResult.status === "rejected") {
-          errors.push(`nonce: ${errorMessage(nonceResult.reason)}`);
-        }
-        if (statsResult.status === "rejected") {
-          errors.push(`mint stats: ${errorMessage(statsResult.reason)}`);
-        }
-
-        return {
-          index,
-          key,
-          address: wallet.address,
-          balance,
-          nonce,
-          mintStats,
-          errors,
-        };
-      })
+    const snapshots = await fetchWalletPreflightBatch(
+      queryRpc,
+      opts.nftContract,
+      wallets
     );
 
     const requiredBalance = BigInt(opts.gasLimit) * opts.maxFeePerGas + plan.value;
@@ -427,6 +401,116 @@ async function runFinalPreflight(opts: LocalSnipeOpts): Promise<{
 
     return { plan, fireTime, eligible: filtered.eligible };
   }
+}
+
+interface WalletForBatchPreflight {
+  key: string;
+  index: number;
+  wallet: Wallet;
+}
+
+function batchValue(
+  outcomes: Map<number, RpcBatchOutcome<string>>,
+  id: number,
+  label: string,
+  errors: string[]
+): string | null {
+  const outcome = outcomes.get(id);
+  if (!outcome) {
+    errors.push(`${label}: batch result missing`);
+    return null;
+  }
+  if (outcome.error) {
+    errors.push(`${label}: ${outcome.error.message}`);
+    return null;
+  }
+  if (typeof outcome.result !== "string") {
+    errors.push(`${label}: result is not a hex string`);
+    return null;
+  }
+  return outcome.result;
+}
+
+function parseBatchQuantity(raw: string, label: string): bigint {
+  if (!/^0x[0-9a-fA-F]+$/.test(raw)) {
+    throw new Error(`${label} returned invalid hex ${raw}`);
+  }
+  return BigInt(raw);
+}
+
+async function fetchWalletPreflightBatch(
+  rpcUrl: string,
+  nftContract: string,
+  wallets: WalletForBatchPreflight[]
+): Promise<WalletPreflightSnapshot[]> {
+  const calls = wallets.flatMap(({ index, wallet }) => {
+    const baseId = index * 3 + 1;
+    return [
+      {
+        id: baseId,
+        method: "eth_getBalance",
+        params: [wallet.address, "pending"],
+      },
+      {
+        id: baseId + 1,
+        method: "eth_getTransactionCount",
+        params: [wallet.address, "pending"],
+      },
+      {
+        id: baseId + 2,
+        method: "eth_call",
+        params: [
+          { to: nftContract, data: encodeMintStatsCall(wallet.address) },
+          "latest",
+        ],
+      },
+    ];
+  });
+  const results = await rpcBatchRequest<string>(rpcUrl, calls);
+  const outcomes = new Map(results.map((result) => [result.id, result]));
+
+  return wallets.map(({ key, index, wallet }) => {
+    const errors: string[] = [];
+    const baseId = index * 3 + 1;
+    const rawBalance = batchValue(outcomes, baseId, "balance", errors);
+    const rawNonce = batchValue(outcomes, baseId + 1, "nonce", errors);
+    const rawMintStats = batchValue(outcomes, baseId + 2, "mint stats", errors);
+    let balance: bigint | null = null;
+    let nonce: number | null = null;
+    let mintStats: WalletPreflightSnapshot["mintStats"] = null;
+
+    try {
+      if (rawBalance) balance = parseBatchQuantity(rawBalance, "balance");
+    } catch (err: unknown) {
+      errors.push(`balance: ${errorMessage(err)}`);
+    }
+    try {
+      if (rawNonce) {
+        const parsed = parseBatchQuantity(rawNonce, "nonce");
+        if (parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error("nonce exceeds JavaScript safe integer range");
+        }
+        nonce = Number(parsed);
+      }
+    } catch (err: unknown) {
+      errors.push(`nonce: ${errorMessage(err)}`);
+    }
+    try {
+      if (rawMintStats) mintStats = decodeMintStatsResult(rawMintStats);
+    } catch (err: unknown) {
+      errors.push(`mint stats: ${errorMessage(err)}`);
+    }
+
+    return {
+      index,
+      key,
+      address: wallet.address,
+      balance,
+      nonce,
+      mintStats,
+      errors,
+    };
+  });
 }
 
 async function signEligibleTransactions(
