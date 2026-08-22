@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import ora from "ora";
+import { performance } from "perf_hooks";
 
 export async function sleep(ms: number): Promise<void> {
   if (ms <= 0) return;
@@ -11,27 +12,30 @@ export async function waitUntil(
   label = "Waiting",
   spinWindowMs = 80
 ): Promise<void> {
-  let remaining = target.getTime() - Date.now();
+  const wallRemaining = target.getTime() - Date.now();
+  const monotonicDeadline = performance.now() + Math.max(0, wallRemaining);
+  let remaining = monotonicDeadline - performance.now();
   if (remaining <= 0) return;
 
   let spinner: ReturnType<typeof ora> | null = null;
   if (remaining > 10_000) {
-    spinner = ora({ text: formatCountdown(target, label), color: "cyan" }).start();
-    while ((remaining = target.getTime() - Date.now()) > 5_000) {
+    spinner = ora({ text: formatCountdown(remaining, label), color: "cyan" }).start();
+    while ((remaining = monotonicDeadline - performance.now()) > 5_000) {
       await sleep(Math.min(500, Math.max(50, remaining - 5_000)));
-      if (spinner) spinner.text = formatCountdown(target, label);
+      if (spinner) spinner.text = formatCountdown(remaining, label);
     }
     spinner.stop();
   }
 
-  remaining = target.getTime() - Date.now();
+  remaining = monotonicDeadline - performance.now();
   if (remaining > spinWindowMs) {
     await sleep(remaining - spinWindowMs);
   }
 
-  while (Date.now() < target.getTime()) {
+  while (performance.now() < monotonicDeadline) {
     // A deliberately short final spin avoids scheduler jitter without burning
-    // CPU during the long wait.
+    // CPU during the long wait. The deadline is monotonic so an NTP correction
+    // during the final wait cannot move the fire time.
   }
 }
 
@@ -49,8 +53,8 @@ export async function waitForMintTime(
   console.log(chalk.bold.green("  🟢 FIRING!\n"));
 }
 
-function formatCountdown(target: Date, label: string): string {
-  const diff = Math.max(0, target.getTime() - Date.now());
+function formatCountdown(remainingMs: number, label: string): string {
+  const diff = Math.max(0, remainingMs);
   const hours = Math.floor(diff / 3_600_000);
   const minutes = Math.floor((diff % 3_600_000) / 60_000);
   const seconds = Math.floor((diff % 60_000) / 1_000);

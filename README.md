@@ -106,7 +106,8 @@ For a future on-chain stage, the default flow is:
 T-5s   verify runtime; refresh drop, base fee, nonce, balances and mint stats
        filter wallets; sign and serialize eligible transactions
 T-1.5s warm the exact approved RPC endpoints
-T0     write the prebuilt raw transactions to all approved endpoints in parallel
+T0     write one prebuilt JSON-RPC batch per endpoint; each batch contains every
+       eligible wallet transaction
 ```
 
 If the project moves its on-chain start time later, the tool reschedules and
@@ -119,6 +120,7 @@ Timing values are configurable:
 ```dotenv
 PREFLIGHT_LEAD_MS=5000
 CONNECTION_WARM_LEAD_MS=1500
+MAX_CHAIN_CLOCK_LAG_MS=5000
 ```
 
 For many wallets or slow RPCs, increase `PREFLIGHT_LEAD_MS` so the final reads and
@@ -170,6 +172,8 @@ JSON-RPC error preservation, and the official SeaDrop immutable layout.
 - Keys remain in process memory and are not written to disk.
 - RPC URLs are masked before display; query strings and credentials are removed.
 - The transaction destination is the verified SeaDrop singleton.
+- The selected NFT runtime hash is pinned at confirmation and checked again
+  before signing.
 - Mint calldata, value and fee recipient are rebuilt from chain state.
 - Only wallets that pass the final preflight are signed.
 - `.env`, `wallets/`, `keys.txt` and `*.key` are git-ignored.

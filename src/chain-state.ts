@@ -1,3 +1,4 @@
+import { keccak256 } from "ethers";
 import { RPC_READ_TIMEOUT_MS, rpcRequest } from "./rpc-client";
 
 interface RpcBlock {
@@ -51,6 +52,31 @@ export async function getBalance(
     timeoutMs
   );
   return parseHexBigInt(value, "eth_getBalance");
+}
+
+export interface RuntimeCodeIdentity {
+  byteLength: number;
+  hash: string;
+}
+
+export async function getRuntimeCodeIdentity(
+  rpcUrl: string,
+  address: string,
+  timeoutMs = RPC_READ_TIMEOUT_MS
+): Promise<RuntimeCodeIdentity> {
+  const code = await rpcRequest<string>(
+    rpcUrl,
+    "eth_getCode",
+    [address, "latest"],
+    timeoutMs
+  );
+  if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(code) || code === "0x") {
+    throw new Error(`eth_getCode returned invalid or empty bytecode for ${address}`);
+  }
+  return {
+    byteLength: (code.length - 2) / 2,
+    hash: keccak256(code).toLowerCase(),
+  };
 }
 
 export async function getLatestBlock(

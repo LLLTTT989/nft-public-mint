@@ -4,16 +4,21 @@
 
 import chalk from "chalk";
 import { performance } from "perf_hooks";
-import { Wallet, formatEther } from "ethers";
+import { Wallet, formatEther, keccak256 } from "ethers";
 import { ChainProfile, explorerTx } from "./chains";
-import { getBalance, getCurrentFeeFloor, getPendingNonce } from "./chain-state";
+import {
+  getBalance,
+  getCurrentFeeFloor,
+  getLatestBlock,
+  getPendingNonce,
+  getRuntimeCodeIdentity,
+} from "./chain-state";
 import { warmConnections } from "./connection-warmer";
 import { filterEligibleWallets, WalletPreflightSnapshot } from "./preflight";
 import {
-  PreparedBlast,
-  blastToAll,
+  blastBatchToAll,
   parseRpcEndpoints,
-  prepareBlast,
+  prepareBatchBlast,
   waitForReceipt,
 } from "./rpc-blast";
 import { RPC_WARM_TIMEOUT_MS, envInt, errorMessage } from "./rpc-client";
@@ -42,6 +47,7 @@ export interface LocalSnipeOpts {
   initialPlan: LocalMintPlan;
   chain: ChainProfile;
   expectedSeaDropNormalizedHash: string;
+  expectedNftRuntimeHash: string;
 }
 
 const PREFLIGHT_LEAD_MS = envInt("PREFLIGHT_LEAD_MS", 5_000, 1_000, 60_000);
@@ -55,7 +61,8 @@ const CONNECTION_WARM_LEAD_MS = envInt(
 interface PreparedWalletTx {
   index: number;
   address: string;
-  blast: PreparedBlast;
+  rawTx: string;
+  txHash: string;
 }
 
 export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
@@ -73,6 +80,12 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
 
   const final = await runFinalPreflight(opts);
   const prepared = await signEligibleTransactions(opts, final);
+  const preparedBatch = prepareBatchBlast(
+    prepared.map((transaction) => ({
+      key: transaction.index,
+      rawTx: transaction.rawTx,
+    }))
+  );
 
   const broadcastUrls = [...opts.rpcUrls];
   if (final.fireTime) {
@@ -122,39 +135,61 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
 
   const endpoints = parseRpcEndpoints(broadcastUrls);
   const dispatchStart = performance.now();
-  const fired = prepared.map((entry) => {
-    const sent = blastToAll(entry.blast, endpoints);
-    return { ...entry, ...sent };
-  });
+  const { responsePromise } = blastBatchToAll(preparedBatch, endpoints);
   const dispatchMs = performance.now() - dispatchStart;
   const stageStartMs = final.plan.drop.startTime * 1_000;
   const sinceStage = Math.max(0, Date.now() - stageStartMs);
 
   console.log(
     chalk.bold.green(
-      `  DISPATCHED ${fired.length} tx(s) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
+      `  DISPATCHED ${prepared.length} tx(s) as ${endpoints.length} endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
     )
   );
-  for (const tx of fired) {
+  for (const tx of prepared) {
     console.log(chalk.gray(`    [W${tx.index}] ${tx.txHash}`));
   }
 
-  const responses = await Promise.all(
-    fired.map(async (tx) => ({ ...tx, results: await tx.responsePromise }))
+  // Receipt polling begins immediately and independently of RPC send responses.
+  // If every endpoint later proves a hard rejection, abort that wallet's poll.
+  const receiptControllers = new Map<number, AbortController>();
+  const receiptPromises = new Map(
+    prepared.map((transaction) => {
+      const controller = new AbortController();
+      receiptControllers.set(transaction.index, controller);
+      return [
+        transaction.index,
+        waitForReceipt(
+          transaction.txHash,
+          opts.queryUrls,
+          60_000,
+          controller.signal
+        ),
+      ] as const;
+    })
   );
+  const responses = await responsePromise;
+  const responsesByKey = new Map(responses.map((response) => [response.key, response]));
+  for (const response of responses) {
+    if (response.results.every((result) => result.status === "rejected")) {
+      receiptControllers.get(response.key)?.abort();
+    }
+  }
 
   console.log(chalk.gray("\n  Checking receipts for accepted or transport-unknown sends..."));
   await Promise.all(
-    responses.map(async (tx) => {
-      const allRejected = tx.results.every((result) => result.status === "rejected");
+    prepared.map(async (tx) => {
+      const response = responsesByKey.get(tx.index);
+      const results = response?.results || [];
+      const allRejected =
+        results.length > 0 && results.every((result) => result.status === "rejected");
       if (allRejected) {
-        const reasons = [...new Set(tx.results.map((result) => result.error).filter(Boolean))];
+        const reasons = [...new Set(results.map((result) => result.error).filter(Boolean))];
         console.log(chalk.bold.red(`  [W${tx.index}] rejected by every RPC.`));
         for (const reason of reasons) console.log(chalk.red(`      ${reason}`));
         return;
       }
 
-      const receipt = await waitForReceipt(tx.txHash, opts.queryUrls, 60_000);
+      const receipt = await receiptPromises.get(tx.index)!;
       if (!receipt) {
         console.log(
           chalk.yellow(
@@ -211,6 +246,16 @@ async function runFinalPreflight(opts: LocalSnipeOpts): Promise<{
       opts.expectedSeaDropNormalizedHash
     );
     console.log(chalk.green("  ✓ SeaDrop runtime still matches the verified reference"));
+
+    const nftRuntime = await getRuntimeCodeIdentity(queryRpc, opts.nftContract);
+    if (nftRuntime.hash !== opts.expectedNftRuntimeHash.toLowerCase()) {
+      throw new Error("NFT contract runtime changed since confirmation; refusing to sign");
+    }
+    console.log(
+      chalk.green(
+        `  ✓ NFT runtime unchanged (${nftRuntime.byteLength} bytes, ${nftRuntime.hash.slice(0, 10)}…)`
+      )
+    );
 
     const plan = await buildLocalMintPlan(
       queryRpc,
@@ -278,7 +323,24 @@ async function runFinalPreflight(opts: LocalSnipeOpts): Promise<{
       fireTime = null;
     }
 
-    const feeFloor = await getCurrentFeeFloor(queryRpc);
+    const latestBlock = await getLatestBlock(queryRpc);
+    const localClockLagMs = Date.now() - latestBlock.timestamp * 1_000;
+    const defaultClockLagLimitMs = opts.chain.chainId === 1 ? 20_000 : 5_000;
+    const clockLagLimitMs = envInt(
+      "MAX_CHAIN_CLOCK_LAG_MS",
+      defaultClockLagLimitMs,
+      500,
+      60_000
+    );
+    if (localClockLagMs < -1_500 || localClockLagMs > clockLagLimitMs) {
+      throw new Error(
+        `Local clock/latest-block skew is ${localClockLagMs}ms (allowed -1500..${clockLagLimitMs}ms); refusing timed signing`
+      );
+    }
+    console.log(chalk.gray(`  Local clock/latest-block skew: ${localClockLagMs}ms`));
+
+    const feeFloor =
+      latestBlock.baseFeePerGas ?? (await getCurrentFeeFloor(queryRpc));
     console.log(chalk.gray(`  Current fee floor: ${Number(feeFloor) / 1e9} gwei`));
     if (opts.maxFeePerGas < feeFloor) {
       throw new Error(
@@ -393,7 +455,8 @@ async function signEligibleTransactions(
     prepared.push({
       index: snapshot.index,
       address: snapshot.address,
-      blast: prepareBlast(rawTx),
+      rawTx,
+      txHash: keccak256(rawTx),
     });
   }
 

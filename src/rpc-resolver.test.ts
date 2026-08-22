@@ -127,3 +127,29 @@ test("only an explicitly trusted sequencer may survive a send-only probe", async
     globalThis.fetch = originalFetch;
   }
 });
+
+test("recognizes Robinhood's live send-only eth_chainId error", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32601,
+          message: "the method eth_chainId does not exist/is not available",
+        },
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+
+  const sequencer = "https://sequencer.mainnet.chain.robinhood.com";
+  try {
+    const plan = await planRpcs([sequencer], 4663, [sequencer]);
+    assert.deepEqual(plan.sendOnly, [sequencer]);
+    assert.deepEqual(plan.urls, [sequencer]);
+    assert.deepEqual(plan.failures, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

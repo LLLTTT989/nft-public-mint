@@ -8,7 +8,11 @@ import {
   isAddress,
 } from "ethers";
 import { CHAINS, ChainProfile, resolveChain } from "./chains";
-import { getBalance, getCurrentFeeFloor } from "./chain-state";
+import {
+  getBalance,
+  getCurrentFeeFloor,
+  getRuntimeCodeIdentity,
+} from "./chain-state";
 import { localPublicSnipe, TimingMode } from "./local-mint";
 import { parseNftLink } from "./nft-link";
 import { askChoice, askHidden, askNumber, askText, askYesNo, closePrompts } from "./prompt";
@@ -103,6 +107,13 @@ export async function runWizard(): Promise<void> {
       `  ✓ Official runtime verified (${runtimeReport.selected.byteLength} bytes, normalized ${shortHash(
         runtimeReport.referenceNormalizedHash
       )})`
+    )
+  );
+
+  const nftRuntime = await getRuntimeCodeIdentity(queryRpc, target.contract);
+  console.log(
+    chalk.green(
+      `  ✓ NFT runtime pinned (${nftRuntime.byteLength} bytes, ${shortHash(nftRuntime.hash)})`
     )
   );
 
@@ -237,6 +248,7 @@ export async function runWizard(): Promise<void> {
   line("Gas", `${maxFeeGwei} / ${priorityGwei} gwei · limit ${gasLimit}`);
   line("Timing", timing.label);
   line("Runtime", shortHash(runtimeReport.referenceNormalizedHash));
+  line("NFT code", shortHash(nftRuntime.hash));
   console.log(chalk.bold.white("───────────────────────"));
 
   if (!(await askYesNo(chalk.bold("Fire?"), false))) {
@@ -261,6 +273,7 @@ export async function runWizard(): Promise<void> {
     initialPlan: mintPlan,
     chain,
     expectedSeaDropNormalizedHash: runtimeReport.referenceNormalizedHash,
+    expectedNftRuntimeHash: nftRuntime.hash,
   });
 }
 

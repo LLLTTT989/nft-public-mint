@@ -50,6 +50,28 @@ export interface PreparedBlast {
   body: string;
 }
 
+export interface BatchBlastInput {
+  key: number;
+  rawTx: string;
+}
+
+export interface PreparedBatchTransaction {
+  key: number;
+  rpcId: number;
+  txHash: string;
+}
+
+export interface PreparedBatchBlast {
+  transactions: PreparedBatchTransaction[];
+  body: string;
+}
+
+export interface BatchBlastOutcome {
+  key: number;
+  txHash: string;
+  results: BlastResult[];
+}
+
 export function prepareBlast(rawTx: string): PreparedBlast {
   return {
     txHash: keccak256(rawTx),
@@ -59,6 +81,31 @@ export function prepareBlast(rawTx: string): PreparedBlast {
       params: [rawTx],
       id: 1,
     }),
+  };
+}
+
+export function prepareBatchBlast(inputs: BatchBlastInput[]): PreparedBatchBlast {
+  if (inputs.length === 0) throw new Error("Cannot prepare an empty RPC batch");
+  const keys = new Set<number>();
+  const transactions = inputs.map((input, index) => {
+    if (keys.has(input.key)) throw new Error(`Duplicate batch key ${input.key}`);
+    keys.add(input.key);
+    return {
+      key: input.key,
+      rpcId: index + 1,
+      txHash: keccak256(input.rawTx),
+    };
+  });
+  return {
+    transactions,
+    body: JSON.stringify(
+      inputs.map((input, index) => ({
+        jsonrpc: "2.0",
+        method: "eth_sendRawTransaction",
+        params: [input.rawTx],
+        id: index + 1,
+      }))
+    ),
   };
 }
 
@@ -151,6 +198,108 @@ async function sendOne(
   }
 }
 
+function classifyBatchPayload(
+  endpoint: RpcEndpoint,
+  expectedHash: string,
+  payload: any
+): BlastResult {
+  if (typeof payload?.result === "string") {
+    if (payload.result.toLowerCase() === expectedHash.toLowerCase()) {
+      return {
+        label: endpoint.label,
+        status: "accepted",
+        txHash: payload.result,
+        error: null,
+      };
+    }
+    return {
+      label: endpoint.label,
+      status: "unknown",
+      txHash: payload.result,
+      error: `RPC returned unexpected transaction hash ${payload.result}`,
+    };
+  }
+
+  const message = payload?.error?.message || JSON.stringify(payload?.error || payload);
+  if (acceptedError(message)) {
+    return { label: endpoint.label, status: "accepted", txHash: null, error: message };
+  }
+  if (ambiguousError(message)) {
+    return { label: endpoint.label, status: "unknown", txHash: null, error: message };
+  }
+  return { label: endpoint.label, status: "rejected", txHash: null, error: message };
+}
+
+async function sendBatchOne(
+  endpoint: RpcEndpoint,
+  prepared: PreparedBatchBlast
+): Promise<Map<number, BlastResult>> {
+  const results = new Map<number, BlastResult>();
+  try {
+    const { response, text } = await fetchTextWithTimeout(
+      endpoint.url,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: prepared.body,
+      },
+      RPC_SEND_TIMEOUT_MS,
+      "eth_sendRawTransaction batch"
+    );
+
+    let payloads: any[];
+    try {
+      const decoded = JSON.parse(text);
+      if (!Array.isArray(decoded)) throw new Error("response is not a JSON-RPC array");
+      payloads = decoded;
+    } catch {
+      const status: BlastStatus =
+        response.status >= 400 && response.status < 500 ? "rejected" : "unknown";
+      for (const transaction of prepared.transactions) {
+        results.set(transaction.key, {
+          label: endpoint.label,
+          status,
+          txHash: null,
+          error: `HTTP ${response.status} non-batch JSON response`,
+        });
+      }
+      return results;
+    }
+
+    const byId = new Map<number, any>();
+    for (const payload of payloads) {
+      const id = Number(payload?.id);
+      if (Number.isInteger(id)) byId.set(id, payload);
+    }
+    for (const transaction of prepared.transactions) {
+      const payload = byId.get(transaction.rpcId);
+      results.set(
+        transaction.key,
+        payload
+          ? classifyBatchPayload(endpoint, transaction.txHash, payload)
+          : {
+              label: endpoint.label,
+              status: "unknown",
+              txHash: null,
+              error: `RPC batch omitted id ${transaction.rpcId}`,
+            }
+      );
+    }
+    return results;
+  } catch (err: unknown) {
+    const message = errorMessage(err);
+    for (const transaction of prepared.transactions) {
+      results.set(transaction.key, {
+        label: endpoint.label,
+        status: "unknown",
+        txHash: null,
+        error: message,
+      });
+    }
+    return results;
+  }
+}
+
 export function blastToAll(
   rawTxOrPrepared: string | PreparedBlast,
   endpoints: RpcEndpoint[]
@@ -163,6 +312,33 @@ export function blastToAll(
     endpoints.map((endpoint) => sendOne(endpoint, prepared.body))
   );
   return { txHash: prepared.txHash, responsePromise };
+}
+
+// Submit every wallet transaction in one JSON-RPC batch per endpoint. This keeps
+// T0 to one write on each pre-warmed connection instead of opening extra sockets
+// for wallet × endpoint fan-out.
+export function blastBatchToAll(
+  prepared: PreparedBatchBlast,
+  endpoints: RpcEndpoint[]
+): { responsePromise: Promise<BatchBlastOutcome[]> } {
+  const responsePromise = Promise.all(
+    endpoints.map((endpoint) => sendBatchOne(endpoint, prepared))
+  ).then((endpointResults) =>
+    prepared.transactions.map((transaction) => ({
+      key: transaction.key,
+      txHash: transaction.txHash,
+      results: endpointResults.map(
+        (results, endpointIndex) =>
+          results.get(transaction.key) || {
+            label: endpoints[endpointIndex].label,
+            status: "unknown" as const,
+            txHash: null,
+            error: "endpoint returned no batch result",
+          }
+      ),
+    }))
+  );
+  return { responsePromise };
 }
 
 export interface ReceiptInfo {
@@ -182,10 +358,12 @@ interface RpcReceipt {
 export async function waitForReceipt(
   txHash: string,
   rpcUrls: string[],
-  timeoutMs = 60_000
+  timeoutMs = 60_000,
+  signal?: AbortSignal
 ): Promise<ReceiptInfo | null> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (signal?.aborted) return null;
     const attempts = await Promise.allSettled(
       rpcUrls.map((rpcUrl) =>
         rpcRequest<RpcReceipt | null>(
@@ -208,6 +386,7 @@ export async function waitForReceipt(
       };
     }
 
+    if (signal?.aborted) return null;
     await new Promise((resolve) => setTimeout(resolve, RPC_RECEIPT_POLL_MS));
   }
   return null;

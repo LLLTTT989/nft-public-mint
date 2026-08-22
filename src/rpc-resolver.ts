@@ -190,7 +190,7 @@ async function probe(
 
 function looksSendOnly(message: string | undefined): boolean {
   if (!message) return false;
-  return /method not found|not supported|not allowed|unsupported method|only.*sendRawTransaction/i.test(
+  return /method not found|does not exist|not available|not supported|not allowed|unsupported method|only.*sendRawTransaction/i.test(
     message
   );
 }
