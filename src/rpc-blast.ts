@@ -66,6 +66,13 @@ export interface PreparedBatchBlast {
   body: string;
 }
 
+export interface StaggeredBatchBlast {
+  offsetMs: number;
+  prepared: PreparedBatchBlast;
+}
+
+export const STAGGERED_BATCH_OFFSETS_MS = [0, 50, 100] as const;
+
 export interface BatchBlastOutcome {
   key: number;
   txHash: string;
@@ -84,15 +91,24 @@ export function prepareBlast(rawTx: string): PreparedBlast {
   };
 }
 
-export function prepareBatchBlast(inputs: BatchBlastInput[]): PreparedBatchBlast {
+export function prepareBatchBlast(
+  inputs: BatchBlastInput[],
+  rpcIdStart = 1
+): PreparedBatchBlast {
   if (inputs.length === 0) throw new Error("Cannot prepare an empty RPC batch");
+  if (!Number.isSafeInteger(rpcIdStart) || rpcIdStart < 1) {
+    throw new Error("RPC batch id start must be a positive safe integer");
+  }
+  if (!Number.isSafeInteger(rpcIdStart + inputs.length - 1)) {
+    throw new Error("RPC batch ids exceed the safe integer range");
+  }
   const keys = new Set<number>();
   const transactions = inputs.map((input, index) => {
     if (keys.has(input.key)) throw new Error(`Duplicate batch key ${input.key}`);
     keys.add(input.key);
     return {
       key: input.key,
-      rpcId: index + 1,
+      rpcId: rpcIdStart + index,
       txHash: keccak256(input.rawTx),
     };
   });
@@ -103,10 +119,46 @@ export function prepareBatchBlast(inputs: BatchBlastInput[]): PreparedBatchBlast
         jsonrpc: "2.0",
         method: "eth_sendRawTransaction",
         params: [input.rawTx],
-        id: index + 1,
+        id: rpcIdStart + index,
       }))
     ),
   };
+}
+
+export function prepareStaggeredBatchBlasts(
+  inputs: BatchBlastInput[]
+): StaggeredBatchBlast[] {
+  if (inputs.length === 0) throw new Error("Cannot stagger an empty RPC batch");
+
+  let sizes: [number, number, number];
+  if (inputs.length === 1) sizes = [1, 0, 0];
+  else if (inputs.length === 2) sizes = [1, 1, 0];
+  else {
+    const base = Math.floor(inputs.length / 3);
+    const remainder = inputs.length % 3;
+    sizes = [base, base, base];
+    if (remainder === 1) sizes[1] += 1;
+    else if (remainder === 2) {
+      sizes[0] += 1;
+      sizes[1] += 1;
+    }
+  }
+
+  const groups: StaggeredBatchBlast[] = [];
+  let inputOffset = 0;
+  let rpcIdStart = 1;
+  for (let groupIndex = 0; groupIndex < sizes.length; groupIndex += 1) {
+    const size = sizes[groupIndex];
+    if (size === 0) continue;
+    const groupInputs = inputs.slice(inputOffset, inputOffset + size);
+    groups.push({
+      offsetMs: STAGGERED_BATCH_OFFSETS_MS[groupIndex],
+      prepared: prepareBatchBlast(groupInputs, rpcIdStart),
+    });
+    inputOffset += size;
+    rpcIdStart += size;
+  }
+  return groups;
 }
 
 function acceptedError(message: string): boolean {

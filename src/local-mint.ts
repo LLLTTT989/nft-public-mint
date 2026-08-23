@@ -17,7 +17,7 @@ import {
   BatchBlastOutcome,
   blastBatchToAll,
   parseRpcEndpoints,
-  prepareBatchBlast,
+  prepareStaggeredBatchBlasts,
   waitForReceipt,
 } from "./rpc-blast";
 import {
@@ -108,7 +108,7 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
 
   const final = await runFinalPreflight(opts);
   const prepared = await signEligibleTransactions(opts, final);
-  const preparedBatch = prepareBatchBlast(
+  const staggeredBatches = prepareStaggeredBatchBlasts(
     prepared.map((transaction) => ({
       key: transaction.index,
       rawTx: transaction.rawTx,
@@ -184,32 +184,52 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
   }
 
   const endpoints = parseRpcEndpoints(broadcastUrls);
-  const dispatchStart = performance.now();
-  const httpBlast = blastBatchToAll(preparedBatch, endpoints);
-  const wsResponsePromises = activeWsSenders.map((sender) =>
-    sender.sendBatch(preparedBatch)
-  );
-  const responsePromise = Promise.all([
-    httpBlast.responsePromise,
-    ...wsResponsePromises,
-  ]).then(mergeBatchOutcomes);
-  const dispatchMs = performance.now() - dispatchStart;
+  const baseFireTimeMs = final.fireTime?.getTime() ?? Date.now();
   const stageStartMs = final.plan.drop.startTime * 1_000;
-  const sinceStage = Math.max(0, Date.now() - stageStartMs);
+  const preparedByIndex = new Map(prepared.map((tx) => [tx.index, tx]));
 
-  console.log(
-    chalk.bold.green(
-      `  DISPATCHED ${prepared.length} tx(s) as ${
-        endpoints.length + activeWsSenders.length
-      } endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
-    )
-  );
-  for (const tx of prepared) {
-    console.log(chalk.gray(`    [W${tx.index}] ${tx.txHash}`));
+  const groupResponsePromises: Promise<BatchBlastOutcome[]>[] = [];
+  for (let groupIndex = 0; groupIndex < staggeredBatches.length; groupIndex += 1) {
+    const group = staggeredBatches[groupIndex];
+    if (group.offsetMs > 0) {
+      await waitUntil(
+        new Date(baseFireTimeMs + group.offsetMs),
+        `Waiting for mint wave ${groupIndex + 1}`,
+        100
+      );
+    }
+
+    const dispatchStart = performance.now();
+    const httpBlast = blastBatchToAll(group.prepared, endpoints);
+    const wsResponsePromises = activeWsSenders.map((sender) =>
+      sender.sendBatch(group.prepared)
+    );
+    groupResponsePromises.push(
+      Promise.all([httpBlast.responsePromise, ...wsResponsePromises]).then(
+        mergeBatchOutcomes
+      )
+    );
+    const dispatchMs = performance.now() - dispatchStart;
+    const sinceStage = Math.max(0, Date.now() - stageStartMs);
+    console.log(
+      chalk.bold.green(
+        `  WAVE ${groupIndex + 1}/${staggeredBatches.length} +${group.offsetMs}ms: ${
+          group.prepared.transactions.length
+        } tx(s) × ${
+          endpoints.length + activeWsSenders.length
+        } endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
+      )
+    );
+    for (const transaction of group.prepared.transactions) {
+      const tx = preparedByIndex.get(transaction.key);
+      if (tx) console.log(chalk.gray(`    [W${tx.index}] ${tx.txHash}`));
+    }
   }
 
-  // Receipt polling begins immediately and independently of RPC send responses.
-  // If every endpoint later proves a hard rejection, abort that wallet's poll.
+  // Keep the complete T0..T+100ms send window free of receipt-query traffic.
+  // Receipt polling starts only after the final wave and remains independent
+  // of RPC send responses. If every endpoint later proves a hard rejection,
+  // abort that wallet's poll.
   const receiptControllers = new Map<number, AbortController>();
   const receiptPromises = new Map(
     prepared.map((transaction) => {
@@ -226,7 +246,8 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
       ] as const;
     })
   );
-  const responses = await responsePromise;
+
+  const responses = await Promise.all(groupResponsePromises).then(mergeBatchOutcomes);
   const responsesByKey = new Map(responses.map((response) => [response.key, response]));
   for (const response of responses) {
     if (response.results.every((result) => result.status === "rejected")) {

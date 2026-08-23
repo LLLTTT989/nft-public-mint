@@ -116,9 +116,15 @@ T-5s   verify runtime; refresh drop, base fee, nonce, balances and mint stats
        in one bounded JSON-RPC batch; filter wallets; sign and serialize
        eligible transactions
 T-1.5s warm the exact approved HTTP endpoints and chain-verify WSS
-T0     write one prebuilt JSON-RPC batch per endpoint; each batch contains every
-       eligible wallet transaction
+T0     send the first balanced wallet wave
+T+50ms send the second balanced wallet wave
+T+100ms send the final balanced wallet wave, then start receipt polling
 ```
+
+With ten eligible wallets the waves are `3 / 4 / 3`. Every wallet transaction
+is sent exactly once per approved endpoint, so each endpoint still receives ten
+`eth_sendRawTransaction` calls in total. The three waves use disjoint JSON-RPC
+IDs and the send window contains no receipt-query traffic.
 
 If the project moves its on-chain start time later, the tool reschedules and
 performs the full final preflight again at the new T-5. If price, fee recipient

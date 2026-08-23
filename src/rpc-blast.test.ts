@@ -4,7 +4,47 @@ import {
   blastBatchToAll,
   parseRpcEndpoints,
   prepareBatchBlast,
+  prepareStaggeredBatchBlasts,
 } from "./rpc-blast";
+
+test("ten-wallet stagger uses 3/4/3 groups with unique RPC ids", () => {
+  const groups = prepareStaggeredBatchBlasts(
+    Array.from({ length: 10 }, (_, key) => ({
+      key,
+      rawTx: `0x${(key + 1).toString(16).padStart(2, "0")}`,
+    }))
+  );
+
+  assert.deepEqual(groups.map((group) => group.offsetMs), [0, 50, 100]);
+  assert.deepEqual(
+    groups.map((group) => group.prepared.transactions.map((tx) => tx.key)),
+    [
+      [0, 1, 2],
+      [3, 4, 5, 6],
+      [7, 8, 9],
+    ]
+  );
+  assert.deepEqual(
+    groups.flatMap((group) => group.prepared.transactions.map((tx) => tx.rpcId)),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  );
+});
+
+test("stagger keeps small filtered wallet sets on the earliest waves", () => {
+  const one = prepareStaggeredBatchBlasts([{ key: 8, rawTx: "0x01" }]);
+  assert.deepEqual(one.map((group) => group.offsetMs), [0]);
+  assert.deepEqual(one[0].prepared.transactions.map((tx) => tx.key), [8]);
+
+  const two = prepareStaggeredBatchBlasts([
+    { key: 2, rawTx: "0x01" },
+    { key: 9, rawTx: "0x02" },
+  ]);
+  assert.deepEqual(two.map((group) => group.offsetMs), [0, 50]);
+  assert.deepEqual(
+    two.map((group) => group.prepared.transactions.map((tx) => tx.rpcId)),
+    [[1], [2]]
+  );
+});
 
 test("batch blast performs one HTTP request per endpoint for every wallet", async () => {
   const originalFetch = globalThis.fetch;
