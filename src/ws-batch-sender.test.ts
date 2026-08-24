@@ -92,7 +92,7 @@ test("WSS sender accepts three staggered groups on one verified socket", async (
     for (const group of groups) {
       outcomes.push(...(await sender.sendBatch(group.prepared, 100)));
     }
-    assert.deepEqual(outcomes.map((outcome) => outcome.key), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(outcomes.map((outcome) => outcome.key), [7, 8, 9, 0, 1, 2, 3, 4, 5, 6]);
     assert.ok(
       outcomes.every((outcome) => outcome.results[0].status === "accepted")
     );

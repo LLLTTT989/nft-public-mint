@@ -7,7 +7,7 @@ import {
   prepareStaggeredBatchBlasts,
 } from "./rpc-blast";
 
-test("ten-wallet stagger uses 3/4/3 groups with unique RPC ids", () => {
+test("ten-wallet stagger sends the final group at T-50 before T0 and T+50", () => {
   const groups = prepareStaggeredBatchBlasts(
     Array.from({ length: 10 }, (_, key) => ({
       key,
@@ -15,17 +15,19 @@ test("ten-wallet stagger uses 3/4/3 groups with unique RPC ids", () => {
     }))
   );
 
-  assert.deepEqual(groups.map((group) => group.offsetMs), [0, 50, 100]);
+  assert.deepEqual(groups.map((group) => group.offsetMs), [-50, 0, 50]);
   assert.deepEqual(
     groups.map((group) => group.prepared.transactions.map((tx) => tx.key)),
     [
+      [7, 8, 9],
       [0, 1, 2],
       [3, 4, 5, 6],
-      [7, 8, 9],
     ]
   );
   assert.deepEqual(
-    groups.flatMap((group) => group.prepared.transactions.map((tx) => tx.rpcId)),
+    groups
+      .flatMap((group) => group.prepared.transactions.map((tx) => tx.rpcId))
+      .sort((a, b) => a - b),
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   );
 });

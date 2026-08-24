@@ -71,7 +71,9 @@ export interface StaggeredBatchBlast {
   prepared: PreparedBatchBlast;
 }
 
-export const STAGGERED_BATCH_OFFSETS_MS = [0, 50, 100] as const;
+// Wallet assignment remains 3 / 4 / 3. The final three-wallet group is sent
+// first so it reaches the network 50ms before the on-chain stage boundary.
+export const STAGGERED_BATCH_OFFSETS_MS = [0, 50, -50] as const;
 
 export interface BatchBlastOutcome {
   key: number;
@@ -158,7 +160,7 @@ export function prepareStaggeredBatchBlasts(
     inputOffset += size;
     rpcIdStart += size;
   }
-  return groups;
+  return groups.sort((a, b) => a.offsetMs - b.offsetMs);
 }
 
 function acceptedError(message: string): boolean {

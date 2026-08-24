@@ -34,7 +34,7 @@ import {
   encodeMintStatsCall,
 } from "./seadrop-public";
 import { verifySelectedRuntimeAgainstHash } from "./seadrop-runtime";
-import { waitForMintTime, waitUntil } from "./timer";
+import { waitUntil } from "./timer";
 import { WsBatchSender, maskWsUrl } from "./ws-batch-sender";
 
 export type TimingMode = "stage" | "custom" | "now";
@@ -91,6 +91,10 @@ function mergeBatchOutcomes(
     }
   }
   return [...merged.values()].sort((a, b) => a.key - b.key);
+}
+
+function signedMilliseconds(value: number): string {
+  return `${value >= 0 ? "+" : ""}${value}ms`;
 }
 
 export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
@@ -177,9 +181,7 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
     );
   }
 
-  if (final.fireTime) {
-    await waitForMintTime(final.fireTime, 0);
-  } else {
+  if (!final.fireTime) {
     console.log(chalk.bold.yellow("\n  🚀 Firing immediately..."));
   }
 
@@ -191,9 +193,10 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
   const groupResponsePromises: Promise<BatchBlastOutcome[]>[] = [];
   for (let groupIndex = 0; groupIndex < staggeredBatches.length; groupIndex += 1) {
     const group = staggeredBatches[groupIndex];
-    if (group.offsetMs > 0) {
+    const waveTime = new Date(baseFireTimeMs + group.offsetMs);
+    if (waveTime.getTime() > Date.now()) {
       await waitUntil(
-        new Date(baseFireTimeMs + group.offsetMs),
+        waveTime,
         `Waiting for mint wave ${groupIndex + 1}`,
         100
       );
@@ -210,14 +213,14 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
       )
     );
     const dispatchMs = performance.now() - dispatchStart;
-    const sinceStage = Math.max(0, Date.now() - stageStartMs);
+    const sinceStage = Date.now() - stageStartMs;
     console.log(
       chalk.bold.green(
-        `  WAVE ${groupIndex + 1}/${staggeredBatches.length} +${group.offsetMs}ms: ${
+        `  WAVE ${groupIndex + 1}/${staggeredBatches.length} ${signedMilliseconds(group.offsetMs)}: ${
           group.prepared.transactions.length
         } tx(s) × ${
           endpoints.length + activeWsSenders.length
-        } endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (+${sinceStage}ms from on-chain stage start)`
+        } endpoint batch(es) in ${dispatchMs.toFixed(2)}ms (${signedMilliseconds(sinceStage)} from on-chain stage start)`
       )
     );
     for (const transaction of group.prepared.transactions) {
@@ -226,7 +229,7 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
     }
   }
 
-  // Keep the complete T0..T+100ms send window free of receipt-query traffic.
+  // Keep the complete T-50..T+50ms send window free of receipt-query traffic.
   // Receipt polling starts only after the final wave and remains independent
   // of RPC send responses. If every endpoint later proves a hard rejection,
   // abort that wallet's poll.
